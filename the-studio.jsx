@@ -633,24 +633,26 @@ function audioBufferToWavBlob(buffer) {
 
 const DB_NAME = "the-studio-db";
 const DB_STORE = "episodes";
+const DB_STATE_STORE = "state";
 
 function idbOpen() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, 2);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains(DB_STORE)) req.result.createObjectStore(DB_STORE, { keyPath: "id" });
+      if (!req.result.objectStoreNames.contains(DB_STATE_STORE)) req.result.createObjectStore(DB_STATE_STORE, { keyPath: "id" });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-function idbTx(mode, fn) {
+function idbTx(mode, fn, store = DB_STORE) {
   return idbOpen().then(
     (db) =>
       new Promise((resolve, reject) => {
-        const tx = db.transaction(DB_STORE, mode);
-        const req = fn(tx.objectStore(DB_STORE));
+        const tx = db.transaction(store, mode);
+        const req = fn(tx.objectStore(store));
         tx.oncomplete = () => {
           db.close();
           resolve(req ? req.result : undefined);
@@ -674,6 +676,13 @@ const storePut = (rec) => (remoteEnabled ? dbEpisodePut(rec) : idbPut(rec));
 const storeGet = (id) => (remoteEnabled ? dbEpisodeGet(id) : idbGet(id));
 const storeDelete = (id) => (remoteEnabled ? dbEpisodeDelete(id) : idbDelete(id));
 const storeAll = () => (remoteEnabled ? dbEpisodeAll() : idbAll());
+
+// Studio state (world / cast / locations / seed / settings / history) follows
+// the same split: shared Supabase row when hosted, local IndexedDB otherwise.
+const idbStateGet = () => idbTx("readonly", (s) => s.get(1), DB_STATE_STORE).then((r) => r?.data || null);
+const idbStatePut = (data) => idbTx("readwrite", (s) => s.put({ id: 1, data }), DB_STATE_STORE);
+const stateLoad = () => (remoteEnabled ? loadStudioState() : idbStateGet());
+const stateSave = (data) => (remoteEnabled ? saveStudioState(data) : idbStatePut(data));
 
 function bytesToB64(buf) {
   const u8 = new Uint8Array(buf);
@@ -836,11 +845,52 @@ const renderTaggedText = (text) =>
 
 /* ------------------------------ UI primitives ------------------------------ */
 
-function Field({ label, children, hint }) {
+// Bumped once per completed studio-state autosave; SavedFlash instances watch
+// it so each edited control can confirm its own save.
+const SaveTickContext = React.createContext(0);
+
+/* Wraps a form control. Marks itself dirty when the user edits anything inside
+   it, then flashes a green check (bottom-right) when the next autosave lands —
+   per-control confirmation that the edit reached the database. `tick` defaults
+   to the shared studio-state save counter; pass one explicitly for controls on
+   a different save path (e.g. the Mix Room's episode autosave). */
+function SavedFlash({ tick, pointer = false, className = "", children }) {
+  const ctxTick = React.useContext(SaveTickContext);
+  const saveTick = tick ?? ctxTick;
+  const [flash, setFlash] = useState(false);
+  const dirtyRef = useRef(false);
+  const lastTickRef = useRef(saveTick);
+  useEffect(() => {
+    if (saveTick === lastTickRef.current) return;
+    lastTickRef.current = saveTick;
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    setFlash(true);
+    const t = setTimeout(() => setFlash(false), 1400);
+    return () => clearTimeout(t);
+  }, [saveTick]);
+  const mark = () => (dirtyRef.current = true);
+  return (
+    <div className={"relative " + className} onInput={mark} onChange={mark} onPointerDown={pointer ? mark : undefined}>
+      {children}
+      <span
+        className={
+          "pointer-events-none absolute bottom-1.5 right-1.5 z-10 w-4 h-4 rounded-full bg-emerald-500 text-white flex items-center justify-center shadow transition-all duration-300 " +
+          (flash ? "opacity-100 scale-100" : "opacity-0 scale-50")
+        }
+        style={{ fontSize: 10 }}
+      >
+        ✓
+      </span>
+    </div>
+  );
+}
+
+function Field({ label, children, hint, flash = true }) {
   return (
     <div className="mb-5">
       <div className="text-xs font-semibold uppercase tracking-widest text-stone-500 mb-1.5">{label}</div>
-      {children}
+      {flash ? <SavedFlash>{children}</SavedFlash> : children}
       {hint && <div className="text-xs text-stone-400 mt-1">{hint}</div>}
     </div>
   );
@@ -875,6 +925,160 @@ function SectionTitle({ kicker, title, action }) {
         <h2 className="font-serif text-3xl text-stone-900 tracking-tight">{title}</h2>
       </div>
       {action}
+    </div>
+  );
+}
+
+/* ------------------------------- Tabs (shadcn) ----------------------------- */
+// Modeled on the shadcn/ui · Radix Tabs API (Tabs / TabsList / TabsTrigger /
+// TabsContent, controlled via value/onValueChange, ARIA tab roles) but
+// implemented inline — this file must stay dependency-free for the claude.ai
+// artifact context.
+
+const TabsContext = React.createContext({ value: null, onValueChange: () => {} });
+
+function Tabs({ value, onValueChange, className = "", children }) {
+  return (
+    <TabsContext.Provider value={{ value, onValueChange }}>
+      <div className={className}>{children}</div>
+    </TabsContext.Provider>
+  );
+}
+
+function TabsList({ className = "", children }) {
+  return (
+    <div role="tablist" className={"inline-flex items-center justify-center gap-1 rounded-lg bg-stone-100 p-1 " + className}>
+      {children}
+    </div>
+  );
+}
+
+function TabsTrigger({ value, disabled = false, children }) {
+  const ctx = React.useContext(TabsContext);
+  const active = ctx.value === value;
+  return (
+    <button
+      role="tab"
+      aria-selected={active}
+      disabled={disabled}
+      onClick={() => ctx.onValueChange(value)}
+      className={
+        "px-4 py-1.5 rounded-md text-sm font-medium whitespace-nowrap transition-colors " +
+        (active
+          ? "bg-white text-stone-900 shadow-sm"
+          : disabled
+          ? "text-stone-300 cursor-not-allowed"
+          : "text-stone-500 hover:text-stone-800")
+      }
+    >
+      {children}
+    </button>
+  );
+}
+
+function TabsContent({ value, className = "", children }) {
+  const ctx = React.useContext(TabsContext);
+  if (ctx.value !== value) return null;
+  return (
+    <div role="tabpanel" className={className}>
+      {children}
+    </div>
+  );
+}
+
+/* ----------------------- Secondary navigation (lists) ---------------------- */
+// Vercel-style 320px collection panel: search + create pinned on top, the
+// list scrolls independently of the main content.
+
+function ListPanel({ search, onSearch, searchPlaceholder = "Search…", action, children }) {
+  return (
+    <aside className="w-80 shrink-0 border-r border-stone-200 bg-white flex flex-col min-h-0">
+      <div className="p-3 border-b border-stone-100 flex items-center gap-2">
+        <input
+          value={search}
+          onChange={(e) => onSearch(e.target.value)}
+          placeholder={searchPlaceholder}
+          className="flex-1 min-w-0 rounded-lg border border-stone-200 bg-stone-50 px-3 py-2 text-sm text-stone-700 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 focus:bg-white"
+        />
+        {action}
+      </div>
+      <div className="flex-1 overflow-y-auto p-2">{children}</div>
+    </aside>
+  );
+}
+
+function ListItem({ active, onClick, title, subtitle, meta }) {
+  return (
+    <button
+      onClick={onClick}
+      className={
+        "w-full text-left rounded-lg px-3 py-2.5 mb-1 transition-colors " +
+        (active ? "bg-stone-200" : "hover:bg-stone-100")
+      }
+    >
+      <div className="flex items-baseline gap-2">
+        <span className={"flex-1 truncate text-sm font-medium " + (active ? "text-stone-900" : "text-stone-800")}>
+          {title}
+        </span>
+        {meta && <span className="shrink-0 text-xs text-stone-400">{meta}</span>}
+      </div>
+      {subtitle && (
+        <div className={"text-xs truncate mt-0.5 " + (active ? "text-stone-500" : "text-stone-400")}>{subtitle}</div>
+      )}
+    </button>
+  );
+}
+
+function ListGroupLabel({ children }) {
+  return (
+    <div className="px-3 pt-3 pb-1.5 text-xs font-semibold uppercase tracking-widest text-stone-400">{children}</div>
+  );
+}
+
+function ListEmpty({ children }) {
+  return <div className="px-3 py-8 text-center text-sm text-stone-400">{children}</div>;
+}
+
+const createBtnCls =
+  "shrink-0 px-3 py-2 rounded-lg bg-stone-900 text-amber-50 text-sm font-medium hover:bg-amber-700 transition-colors";
+
+/* ------------------------------- Script view ------------------------------- */
+
+function ScriptView({ script }) {
+  if (!script)
+    return (
+      <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+        No script yet — run the Writing Room and the latest draft will appear here.
+      </div>
+    );
+  return (
+    <div>
+      <SectionTitle kicker="Current draft" title={script.title || "Untitled episode"} />
+      {script.logline && <p className="text-stone-500 italic mb-6 -mt-3">{script.logline}</p>}
+      <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
+        {(script.scenes || []).map((sc, si) => (
+          <div key={si} className={si > 0 ? "mt-8" : ""}>
+            <div className="pb-2 mb-3 text-xs font-semibold uppercase tracking-widest text-amber-700 border-b border-stone-100">
+              Scene {si + 1} · {sc.location}
+            </div>
+            <div className="space-y-3">
+              {(sc.lines || []).map((ln, li) => (
+                <div key={li}>
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wide text-stone-500 w-20 shrink-0">
+                      {ln.character}
+                    </span>
+                    <span className="flex-1 text-sm leading-relaxed text-stone-700">{renderTaggedText(ln.text)}</span>
+                  </div>
+                  {(ln.delivery_note || ln.direction) && (
+                    <div className="text-xs italic text-amber-800 ml-20 mt-0.5">✎ {ln.delivery_note || ln.direction}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -1707,7 +1911,36 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
 /* --------------------------------- The app -------------------------------- */
 
 export default function TheStudio() {
-  const [tab, setTab] = useState("studio");
+  // Navigation: primary section → (for collections) selected item → tab view.
+  const [section, setSection] = useState("episodes");
+  const [epSel, setEpSel] = useState("current"); // "current" | history index
+  const [epView, setEpView] = useState("writing"); // writing | script | playback | mix
+  const [locSel, setLocSel] = useState(0);
+  const [locView, setLocView] = useState("overview"); // overview | soundstage
+  const [castSel, setCastSel] = useState(0);
+  const [libSel, setLibSel] = useState(null); // library record id
+  const [panelQuery, setPanelQuery] = useState("");
+
+  // Legacy navigation shim — the pipeline code below still navigates by the
+  // old single-tab keys.
+  function setTab(key) {
+    if (key === "studio") {
+      setSection("episodes");
+      setEpSel("current");
+      setEpView("writing");
+    } else if (key === "episode") {
+      setSection("episodes");
+      setEpSel("current");
+      setEpView("playback");
+    } else if (key === "mixroom") {
+      setSection("episodes");
+      setEpSel("current");
+      setEpView("mix");
+    } else {
+      setSection(key);
+    }
+  }
+
   const [world, setWorld] = useState(DEFAULT_WORLD);
   const [cast, setCast] = useState(DEFAULT_CAST);
   const [locations, setLocations] = useState(DEFAULT_LOCATIONS);
@@ -1753,21 +1986,26 @@ export default function TheStudio() {
   const [library, setLibrary] = useState([]);
   const [libStatus, setLibStatus] = useState("");
 
-  // Shared studio state (hosted mode): world/cast/locations/settings/history
-  // live in one Supabase row so the whole team works on the same show.
-  const [syncStatus, setSyncStatus] = useState(remoteEnabled ? "loading shared state…" : "");
-  const stateLoadedRef = useRef(!remoteEnabled);
+  // Studio state — world/cast/locations/seed/settings/history. Hosted mode
+  // syncs one shared Supabase row so the whole team works on the same show;
+  // local mode autosaves the same payload to IndexedDB.
+  const [syncStatus, setSyncStatus] = useState(remoteEnabled ? "loading shared state…" : "loading saved state…");
+  const stateLoadedRef = useRef(false);
+
+  // Save-confirmation ticks for the SavedFlash check marks — one per save path.
+  const [stateSaveTick, setStateSaveTick] = useState(0);
+  const [mixSaveTick, setMixSaveTick] = useState(0);
 
   useEffect(() => {
-    if (!remoteEnabled) return;
     (async () => {
       try {
-        const s = await loadStudioState();
+        const s = await stateLoad();
         if (s) {
           if (s.world) setWorld(s.world);
           if (s.cast) setCast(s.cast);
           if (s.locations) setLocations(s.locations);
           if (s.history) setHistory(s.history);
+          if (typeof s.seed === "string") setSeed(s.seed);
           if (s.settings) setSettings((prev) => ({ ...prev, ...s.settings }));
         }
         setSyncStatus("synced");
@@ -1780,17 +2018,46 @@ export default function TheStudio() {
   }, []);
 
   useEffect(() => {
-    if (!remoteEnabled || !stateLoadedRef.current) return;
+    if (!stateLoadedRef.current) return;
     const t = setTimeout(async () => {
       try {
-        await saveStudioState({ world, cast, locations, history, settings });
+        // Local mode never persists the API keys — the Settings hint promises
+        // they're held in memory only. Hosted mode shares them via the team row.
+        const saved = remoteEnabled ? settings : { elModel: settings.elModel };
+        await stateSave({ world, cast, locations, history, seed, settings: saved });
         setSyncStatus("synced");
+        setStateSaveTick((n) => n + 1);
       } catch (e) {
         setSyncStatus(`sync failed: ${e.message}`);
       }
     }, 1200);
     return () => clearTimeout(t);
-  }, [world, cast, locations, history, settings]);
+  }, [world, cast, locations, history, settings, seed]);
+
+  // Mix Room autosave — once an episode is in the library, every clip edit
+  // (drag nudge, volume/pan, spatial pad, mute) and specialist pacing change
+  // is written back to its record. persistedMixRef holds what the store last
+  // saw, so loading or hand-saving an episode doesn't trigger a re-upload.
+  const persistedMixRef = useRef(null);
+  useEffect(() => {
+    if (!episode?.savedId || !episode.assetIndex || generating) return;
+    const sig = JSON.stringify({ edits: mixEdits, mixed });
+    if (sig === persistedMixRef.current) return;
+    const t = setTimeout(async () => {
+      try {
+        const rec = buildEpisodeRecord();
+        await storePut(rec);
+        persistedMixRef.current = sig;
+        setMixSaveTick((n) => n + 1);
+        setLibStatus(`Autosaved "${rec.title}"`);
+        refreshLibrary();
+      } catch (e) {
+        setLibStatus(`Autosave failed: ${e.message}`);
+      }
+    }, 2500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mixEdits, mixed, episode, generating]);
 
   const cancelRef = useRef(false);
   // Raw bytes + decoded audio from every foley run, keyed by a content hash of
@@ -2423,6 +2690,8 @@ export default function TheStudio() {
     try {
       const rec = buildEpisodeRecord();
       await storePut(rec);
+      persistedMixRef.current = JSON.stringify({ edits: rec.mixEdits, mixed: rec.mixed });
+      setMixSaveTick((n) => n + 1);
       setEpisode((ep) => ({ ...ep, savedId: rec.id }));
       setLibStatus(`Saved "${rec.title}" (${rec.sizeMB} MB of audio stems)`);
       refreshLibrary();
@@ -2447,6 +2716,7 @@ export default function TheStudio() {
       const edits = rec.mixEdits || { clips: {} };
       mixEditsRef.current = edits;
       _setMixEdits(edits);
+      persistedMixRef.current = JSON.stringify({ edits, mixed: rec.mixed });
 
       // Re-decode stems into the content-hash cache, rebuild the asset maps,
       // and re-render the mix (the WAV is never stored — it's reproducible).
@@ -2566,25 +2836,47 @@ export default function TheStudio() {
     }
   }
 
+  /* ------------------------------ New episode ------------------------------ */
+
+  function startNewEpisode() {
+    if (generating) return;
+    if (script && !window.confirm("Start a new episode? The current production state will be cleared.")) return;
+    setScript(null);
+    setDirected(null);
+    setManifest(null);
+    setMixed(null);
+    setEpisode(null);
+    setAssetPlan([]);
+    setAwaitConfirm(null);
+    setFatalError("");
+    setFailedStage(null);
+    setStages(STAGE_DEFS.map((s) => ({ ...s, status: "idle", note: "" })));
+    setMixEdits({ clips: {} });
+    setMixDirty(false);
+    setSeed("");
+    setEpSel("current");
+    setEpView("writing");
+  }
+
   /* --------------------------------- Render --------------------------------- */
 
   const NAV = [
-    { key: "world", label: "World", icon: "✦" },
-    { key: "cast", label: "Cast", icon: "☻" },
+    { key: "episodes", label: "Episodes", icon: "♫" },
     { key: "locations", label: "Locations", icon: "⌂" },
-    { key: "studio", label: "The Studio", icon: "●" },
-    { key: "episode", label: "Episode", icon: "♫" },
-    { key: "mixroom", label: "Mix Room", icon: "◧" },
+    { key: "cast", label: "Cast", icon: "☻" },
     { key: "library", label: "Library", icon: "▤" },
+    { key: "world", label: "World", icon: "✦" },
     { key: "settings", label: "Settings", icon: "⚙" },
   ];
+  const COLLECTIONS = ["episodes", "locations", "cast", "library"];
 
   const estChars = "≈ 8,000–9,500";
 
   return (
-    <div className="min-h-screen bg-stone-50 text-stone-800 flex">
-      {/* Sidebar */}
-      <aside className="w-60 shrink-0 border-r border-stone-200 bg-white flex flex-col">
+    <SaveTickContext.Provider value={stateSaveTick}>
+    <div className="h-screen overflow-hidden bg-stone-50 text-stone-800 flex">
+      {/* Primary navigation */}
+      <aside className="w-60 shrink-0 border-r border-stone-200 bg-white flex flex-col min-h-0">
         <div className="px-6 pt-8 pb-6 border-b border-stone-100">
           <div className="text-xs font-semibold uppercase tracking-widest text-amber-700">The Studio</div>
           <div className="font-serif text-xl text-stone-900 mt-1 leading-tight">{world.showTitle || "Untitled Show"}</div>
@@ -2592,21 +2884,24 @@ export default function TheStudio() {
             {history.length} episode{history.length === 1 ? "" : "s"} in the can
           </div>
         </div>
-        <nav className="p-3 flex-1">
+        <nav className="p-3 flex-1 overflow-y-auto">
           {NAV.map((n) => (
             <button
               key={n.key}
-              onClick={() => setTab(n.key)}
+              onClick={() => {
+                setSection(n.key);
+                setPanelQuery("");
+              }}
               className={
                 "w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-sm mb-1 transition-colors text-left " +
-                (tab === n.key
-                  ? "bg-stone-900 text-amber-50 font-medium shadow-sm"
+                (section === n.key
+                  ? "bg-stone-200 text-stone-900 font-medium"
                   : "text-stone-600 hover:bg-stone-100")
               }
             >
-              <span className={tab === n.key ? "text-amber-400" : "text-stone-400"}>{n.icon}</span>
+              <span className={section === n.key ? "text-amber-700" : "text-stone-400"}>{n.icon}</span>
               {n.label}
-              {n.key === "episode" && episode && tab !== "episode" && (
+              {n.key === "episodes" && episode && section !== "episodes" && (
                 <span className="ml-auto w-2 h-2 rounded-full bg-amber-600" />
               )}
             </button>
@@ -2616,24 +2911,197 @@ export default function TheStudio() {
           Writers · Director · Producer
           <br />
           powered by Claude &amp; ElevenLabs
-          {remoteEnabled && (
-            <div className="mt-3 flex items-center justify-between gap-2">
-              <span className={syncStatus.startsWith("sync failed") ? "text-red-500" : "text-stone-400"}>
-                ⟳ {syncStatus}
-              </span>
+          <div className="mt-3 flex items-center justify-between gap-2">
+            <span className={syncStatus.startsWith("sync failed") ? "text-red-500" : "text-stone-400"}>
+              ⟳ {syncStatus}
+            </span>
+            {remoteEnabled && (
               <button onClick={signOut} className="text-stone-400 underline hover:text-amber-700">
                 sign out
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </aside>
 
+      {/* Secondary navigation — collection panels */}
+      {section === "episodes" &&
+        (() => {
+          const q = panelQuery.trim().toLowerCase();
+          const currentTitle = script?.title || `Episode ${history.length + 1}`;
+          const showCurrent = !q || currentTitle.toLowerCase().includes(q);
+          const past = history
+            .map((h, i) => ({ h, i }))
+            .filter(({ h }) => !q || (h.title || "").toLowerCase().includes(q))
+            .reverse();
+          return (
+            <ListPanel
+              search={panelQuery}
+              onSearch={setPanelQuery}
+              searchPlaceholder="Search episodes…"
+              action={
+                <button onClick={startNewEpisode} disabled={generating} className={createBtnCls}>
+                  + Create
+                </button>
+              }
+            >
+              <ListGroupLabel>In production</ListGroupLabel>
+              {showCurrent && (
+                <ListItem
+                  active={epSel === "current"}
+                  onClick={() => setEpSel("current")}
+                  title={currentTitle}
+                  subtitle={generating ? "In production…" : script?.logline || "Ready when you are"}
+                  meta={episode ? fmtTime(episode.buffer.duration) : null}
+                />
+              )}
+              {past.length > 0 && <ListGroupLabel>In the can</ListGroupLabel>}
+              {past.map(({ h, i }) => (
+                <ListItem
+                  key={i}
+                  active={epSel === i}
+                  onClick={() => setEpSel(i)}
+                  title={h.title}
+                  subtitle={h.logline}
+                  meta={`Ep ${i + 1}`}
+                />
+              ))}
+              {!showCurrent && past.length === 0 && <ListEmpty>No episodes match.</ListEmpty>}
+            </ListPanel>
+          );
+        })()}
+      {section === "locations" && (
+        <ListPanel
+          search={panelQuery}
+          onSearch={setPanelQuery}
+          searchPlaceholder="Search locations…"
+          action={
+            <button
+              onClick={() => {
+                setLocations([
+                  ...locations,
+                  { id: `location_${locations.length + 1}`, name: "New Location", description: "", ambience: "", signatureSounds: "" },
+                ]);
+                setLocSel(locations.length);
+                setLocView("overview");
+              }}
+              className={createBtnCls}
+            >
+              + Create
+            </button>
+          }
+        >
+          {locations.length === 0 && <ListEmpty>No locations yet — create one.</ListEmpty>}
+          {locations.map((l, i) => {
+            const q = panelQuery.trim().toLowerCase();
+            if (q && !(l.name || "").toLowerCase().includes(q) && !(l.description || "").toLowerCase().includes(q))
+              return null;
+            return (
+              <ListItem
+                key={i}
+                active={locSel === i}
+                onClick={() => setLocSel(i)}
+                title={l.name || "Untitled location"}
+                subtitle={l.description}
+              />
+            );
+          })}
+        </ListPanel>
+      )}
+      {section === "cast" && (
+        <ListPanel
+          search={panelQuery}
+          onSearch={setPanelQuery}
+          searchPlaceholder="Search cast…"
+          action={
+            <button
+              onClick={() => {
+                setCast([
+                  ...cast,
+                  {
+                    id: `character_${cast.length + 1}`,
+                    name: "New Character",
+                    persona: "",
+                    quirks: "",
+                    relationships: "",
+                    voiceId: "",
+                    settings: { stability: 0.5, similarity_boost: 0.8, style: 0.4 },
+                  },
+                ]);
+                setCastSel(cast.length);
+              }}
+              className={createBtnCls}
+            >
+              + Create
+            </button>
+          }
+        >
+          {cast.length === 0 && <ListEmpty>No characters yet — create one.</ListEmpty>}
+          {cast.map((c, i) => {
+            const q = panelQuery.trim().toLowerCase();
+            if (q && !(c.name || "").toLowerCase().includes(q) && !(c.persona || "").toLowerCase().includes(q))
+              return null;
+            return (
+              <ListItem
+                key={i}
+                active={castSel === i}
+                onClick={() => setCastSel(i)}
+                title={c.name || "Unnamed character"}
+                subtitle={c.persona}
+              />
+            );
+          })}
+        </ListPanel>
+      )}
+      {section === "library" && (
+        <ListPanel
+          search={panelQuery}
+          onSearch={setPanelQuery}
+          searchPlaceholder="Search the vault…"
+          action={
+            <label className={createBtnCls + " cursor-pointer"}>
+              ⇪ Import
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) importEpisodeFile(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          }
+        >
+          {library.length === 0 && (
+            <ListEmpty>
+              Nothing in the vault. Save an episode from playback, or import a{" "}
+              <span className="font-mono text-xs">.studio.json</span> file.
+            </ListEmpty>
+          )}
+          {library.map((rec) => {
+            const q = panelQuery.trim().toLowerCase();
+            if (q && !(rec.title || "").toLowerCase().includes(q)) return null;
+            return (
+              <ListItem
+                key={rec.id}
+                active={libSel === rec.id}
+                onClick={() => setLibSel(rec.id)}
+                title={rec.title}
+                subtitle={rec.logline}
+                meta={fmtTime(rec.duration || 0)}
+              />
+            );
+          })}
+        </ListPanel>
+      )}
+
       {/* Main */}
-      <main className="flex-1 overflow-y-auto">
+      <main className="flex-1 min-w-0 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-10 py-12">
           {/* ------------------------------- WORLD ------------------------------ */}
-          {tab === "world" && (
+          {section === "world" && (
             <div>
               <SectionTitle kicker="The bible" title="World" />
               <Field label="Show title">
@@ -2672,34 +3140,19 @@ export default function TheStudio() {
           )}
 
           {/* ------------------------------- CAST ------------------------------- */}
-          {tab === "cast" && (
+          {section === "cast" && cast.length === 0 && (
             <div>
-              <SectionTitle
-                kicker="Dossiers"
-                title="Cast"
-                action={
-                  <button
-                    onClick={() =>
-                      setCast([
-                        ...cast,
-                        {
-                          id: `character_${cast.length + 1}`,
-                          name: "New Character",
-                          persona: "",
-                          quirks: "",
-                          relationships: "",
-                          voiceId: "",
-                          settings: { stability: 0.5, similarity_boost: 0.8, style: 0.4 },
-                        },
-                      ])
-                    }
-                    className="px-4 py-2 rounded-lg bg-stone-900 text-amber-50 text-sm font-medium hover:bg-amber-700 transition-colors"
-                  >
-                    + Add character
-                  </button>
-                }
-              />
+              <SectionTitle kicker="Dossiers" title="Cast" />
+              <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                No characters yet — create one from the list on the left.
+              </div>
+            </div>
+          )}
+          {section === "cast" && cast.length > 0 && (
+            <div>
+              <SectionTitle kicker="Dossier" title="Cast" />
               {cast.map((c, idx) => {
+                if (idx !== Math.min(castSel, cast.length - 1)) return null;
                 const update = (patch) => setCast(cast.map((x, i) => (i === idx ? { ...x, ...patch } : x)));
                 return (
                   <div key={idx} className="rounded-xl border border-stone-200 bg-white p-6 mb-6 shadow-sm">
@@ -2713,7 +3166,10 @@ export default function TheStudio() {
                         <div className="text-xs font-mono text-stone-400 mt-1">id: {c.id}</div>
                       </div>
                       <button
-                        onClick={() => setCast(cast.filter((_, i) => i !== idx))}
+                        onClick={() => {
+                          setCast(cast.filter((_, i) => i !== idx));
+                          setCastSel(Math.max(0, idx - 1));
+                        }}
                         className="text-stone-300 hover:text-red-500 text-sm transition-colors"
                       >
                         remove
@@ -2767,64 +3223,123 @@ export default function TheStudio() {
           )}
 
           {/* ----------------------------- LOCATIONS ---------------------------- */}
-          {tab === "locations" && (
+          {section === "locations" && locations.length === 0 && (
+            <div>
+              <SectionTitle kicker="Scene library" title="Locations" />
+              <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                No locations yet — create one from the list on the left.
+              </div>
+            </div>
+          )}
+          {section === "locations" &&
+            locations.length > 0 &&
+            (() => {
+              const idx = Math.min(locSel, locations.length - 1);
+              const l = locations[idx];
+              const update = (patch) => setLocations(locations.map((x, i) => (i === idx ? { ...x, ...patch } : x)));
+              return (
+                <Tabs value={locView} onValueChange={setLocView}>
+                  <div className="flex justify-center mb-8">
+                    <TabsList>
+                      <TabsTrigger value="overview">Overview</TabsTrigger>
+                      <TabsTrigger value="soundstage">Soundstage</TabsTrigger>
+                    </TabsList>
+                  </div>
+                  <TabsContent value="overview">
+                    <SectionTitle kicker="Scene library" title={l.name || "Untitled location"} />
+                    <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
+                      <div className="flex items-start justify-between mb-4">
+                        <div className="flex-1 mr-4">
+                          <input
+                            className="font-serif text-2xl text-stone-900 w-full bg-transparent border-b border-transparent hover:border-stone-200 focus:border-amber-500 focus:outline-none pb-1"
+                            value={l.name}
+                            onChange={(e) => update({ name: e.target.value, id: slugify(e.target.value) })}
+                          />
+                          <div className="text-xs font-mono text-stone-400 mt-1">id: {l.id}</div>
+                        </div>
+                        <button
+                          onClick={() => {
+                            setLocations(locations.filter((_, i) => i !== idx));
+                            setLocSel(Math.max(0, idx - 1));
+                          }}
+                          className="text-stone-300 hover:text-red-500 text-sm transition-colors"
+                        >
+                          remove
+                        </button>
+                      </div>
+                      <Field label="Description">
+                        <textarea className={inputCls + " h-20"} value={l.description} onChange={(e) => update({ description: e.target.value })} />
+                      </Field>
+                    </div>
+                  </TabsContent>
+                  <TabsContent value="soundstage">
+                    <SectionTitle kicker="Soundstage" title={l.name || "Untitled location"} />
+                    <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
+                      <Field label="Ambience prompt" hint="A continuous, loopable background texture — fed to ElevenLabs sound generation.">
+                        <textarea className={inputCls + " h-16"} value={l.ambience} onChange={(e) => update({ ambience: e.target.value })} />
+                      </Field>
+                      <Field label="Signature sounds" hint="The producer draws foley cues from these.">
+                        <input className={inputCls} value={l.signatureSounds} onChange={(e) => update({ signatureSounds: e.target.value })} />
+                      </Field>
+                    </div>
+                  </TabsContent>
+                </Tabs>
+              );
+            })()}
+
+          {/* ------------------------- EPISODES · IN THE CAN --------------------- */}
+          {section === "episodes" && epSel !== "current" && (
             <div>
               <SectionTitle
-                kicker="Scene library"
-                title="Locations"
-                action={
-                  <button
-                    onClick={() =>
-                      setLocations([
-                        ...locations,
-                        { id: `location_${locations.length + 1}`, name: "New Location", description: "", ambience: "", signatureSounds: "" },
-                      ])
-                    }
-                    className="px-4 py-2 rounded-lg bg-stone-900 text-amber-50 text-sm font-medium hover:bg-amber-700 transition-colors"
-                  >
-                    + Add location
-                  </button>
-                }
+                kicker={`Episode ${(typeof epSel === "number" ? epSel : 0) + 1} · in the can`}
+                title={history[epSel]?.title || "Episode"}
               />
-              {locations.map((l, idx) => {
-                const update = (patch) => setLocations(locations.map((x, i) => (i === idx ? { ...x, ...patch } : x)));
-                return (
-                  <div key={idx} className="rounded-xl border border-stone-200 bg-white p-6 mb-6 shadow-sm">
-                    <div className="flex items-start justify-between mb-4">
-                      <div className="flex-1 mr-4">
-                        <input
-                          className="font-serif text-2xl text-stone-900 w-full bg-transparent border-b border-transparent hover:border-stone-200 focus:border-amber-500 focus:outline-none pb-1"
-                          value={l.name}
-                          onChange={(e) => update({ name: e.target.value, id: slugify(e.target.value) })}
-                        />
-                        <div className="text-xs font-mono text-stone-400 mt-1">id: {l.id}</div>
-                      </div>
-                      <button
-                        onClick={() => setLocations(locations.filter((_, i) => i !== idx))}
-                        className="text-stone-300 hover:text-red-500 text-sm transition-colors"
-                      >
-                        remove
-                      </button>
+              {history[epSel] ? (
+                <div>
+                  <p className="text-stone-500 italic mb-6 -mt-3">{history[epSel].logline}</p>
+                  <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
+                    <div className="text-xs font-semibold uppercase tracking-widest text-stone-500 mb-3">
+                      Continuity summary
                     </div>
-                    <Field label="Description">
-                      <textarea className={inputCls + " h-20"} value={l.description} onChange={(e) => update({ description: e.target.value })} />
-                    </Field>
-                    <Field label="Ambience prompt" hint="A continuous, loopable background texture — fed to ElevenLabs sound generation.">
-                      <textarea className={inputCls + " h-16"} value={l.ambience} onChange={(e) => update({ ambience: e.target.value })} />
-                    </Field>
-                    <Field label="Signature sounds" hint="The producer draws foley cues from these.">
-                      <input className={inputCls} value={l.signatureSounds} onChange={(e) => update({ signatureSounds: e.target.value })} />
-                    </Field>
+                    <p className="text-sm leading-relaxed text-stone-700">{history[epSel].summary}</p>
                   </div>
-                );
-              })}
+                  <div className="text-xs text-stone-400 mt-4">
+                    Full audio and stems live in the{" "}
+                    <button onClick={() => setSection("library")} className="text-amber-700 underline">
+                      Library
+                    </button>{" "}
+                    if this episode was saved.
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                  Episode not found.
+                </div>
+              )}
             </div>
           )}
 
-          {/* ------------------------------ STUDIO ------------------------------ */}
-          {tab === "studio" && (
+          {/* ------------------------ EPISODES · CURRENT ------------------------- */}
+          {section === "episodes" && epSel === "current" && (
+            <Tabs value={epView} onValueChange={setEpView}>
+              <div className="flex justify-center mb-8">
+                <TabsList>
+                  <TabsTrigger value="writing">Writing Room</TabsTrigger>
+                  <TabsTrigger value="script" disabled={!script}>
+                    Script
+                  </TabsTrigger>
+                  <TabsTrigger value="playback" disabled={!episode}>
+                    Episode
+                  </TabsTrigger>
+                  <TabsTrigger value="mix" disabled={!episode?.assets}>
+                    Mix Room
+                  </TabsTrigger>
+                </TabsList>
+              </div>
+
+              <TabsContent value="writing">
             <div>
-              <SectionTitle kicker="Production floor" title="The Studio" />
+              <SectionTitle kicker="Production floor" title="Writing Room" />
 
               <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm mb-8">
                 <Field label="Episode seed (optional)" hint="A premise, an image, a complication. Leave blank and the writers' room invents.">
@@ -3085,128 +3600,130 @@ export default function TheStudio() {
                 ))}
               </div>
             </div>
+              </TabsContent>
+
+              {/* ------------------------------ SCRIPT ----------------------------- */}
+              <TabsContent value="script">
+                <ScriptView script={mixed || manifest || directed || script} />
+              </TabsContent>
+
+              {/* ----------------------------- PLAYBACK ---------------------------- */}
+              <TabsContent value="playback">
+                {episode ? (
+                  <EpisodeView
+                    episode={episode}
+                    onSave={saveEpisodeToLibrary}
+                    saveNote={libStatus}
+                    onRetrySkipped={() => {
+                      setEpView("writing");
+                      runPipeline("foley");
+                    }}
+                  />
+                ) : (
+                  <div>
+                    <SectionTitle kicker="Playback" title="Episode" />
+                    <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                      Nothing in the can yet.{" "}
+                      <button onClick={() => setEpView("writing")} className="text-amber-700 underline">
+                        Head to the Writing Room
+                      </button>{" "}
+                      and generate one.
+                    </div>
+                  </div>
+                )}
+              </TabsContent>
+
+              {/* ----------------------------- MIX ROOM ----------------------------- */}
+              <TabsContent value="mix">
+                {episode?.assets ? (
+                  <MixRoom
+                    episode={episode}
+                    mixEdits={mixEdits}
+                    setMixEdits={setMixEdits}
+                    onRerender={() => rerenderMix()}
+                    remixing={remixing}
+                    dirty={mixDirty}
+                    onSpecialist={runMixSpecialist}
+                    specBusy={specBusy}
+                    specNote={specNote}
+                  />
+                ) : (
+                  <div>
+                    <SectionTitle kicker="Spatial mix" title="Mix Room" />
+                    <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                      The mix room opens once an episode's audio stems are in hand —{" "}
+                      <button onClick={() => setEpView("writing")} className="text-amber-700 underline">
+                        generate an episode
+                      </button>{" "}
+                      or load one from the{" "}
+                      <button onClick={() => setSection("library")} className="text-amber-700 underline">
+                        library
+                      </button>
+                      .
+                    </div>
+                  </div>
+                )}
+              </TabsContent>
+            </Tabs>
           )}
 
-          {/* ------------------------------ EPISODE ----------------------------- */}
-          {tab === "episode" &&
-            (episode ? (
-              <EpisodeView
-                episode={episode}
-                onSave={saveEpisodeToLibrary}
-                saveNote={libStatus}
-                onRetrySkipped={() => {
-                  setTab("studio");
-                  runPipeline("foley");
-                }}
-              />
-            ) : (
-              <div>
-                <SectionTitle kicker="Playback" title="Episode" />
-                <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                  Nothing in the can yet.{" "}
-                  <button onClick={() => setTab("studio")} className="text-amber-700 underline">
-                    Head to The Studio
-                  </button>{" "}
-                  and generate one.
-                </div>
-              </div>
-            ))}
-
-          {/* ----------------------------- MIX ROOM ----------------------------- */}
-          {tab === "mixroom" &&
-            (episode?.assets ? (
-              <MixRoom
-                episode={episode}
-                mixEdits={mixEdits}
-                setMixEdits={setMixEdits}
-                onRerender={() => rerenderMix()}
-                remixing={remixing}
-                dirty={mixDirty}
-                onSpecialist={runMixSpecialist}
-                specBusy={specBusy}
-                specNote={specNote}
-              />
-            ) : (
-              <div>
-                <SectionTitle kicker="Spatial mix" title="Mix Room" />
-                <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                  The mix room opens once an episode's audio stems are in hand —{" "}
-                  <button onClick={() => setTab("studio")} className="text-amber-700 underline">
-                    generate an episode
-                  </button>{" "}
-                  or load one from the{" "}
-                  <button onClick={() => setTab("library")} className="text-amber-700 underline">
-                    library
-                  </button>
-                  .
-                </div>
-              </div>
-            ))}
-
           {/* ------------------------------ LIBRARY ------------------------------ */}
-          {tab === "library" && (
-            <div>
-              <SectionTitle
-                kicker="The vault"
-                title="Library"
-                action={
-                  <label className="px-4 py-2 rounded-lg bg-stone-900 text-amber-50 text-sm font-medium hover:bg-amber-700 transition-colors cursor-pointer">
-                    ⇪ Import episode
-                    <input
-                      type="file"
-                      accept=".json,application/json"
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) importEpisodeFile(f);
-                        e.target.value = "";
-                      }}
-                    />
-                  </label>
-                }
-              />
-              {libStatus && <div className="text-sm text-stone-500 mb-4">{libStatus}</div>}
-              {library.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                  Nothing in the vault. Save an episode from the Episode tab, or import a <span className="font-mono text-xs">.studio.json</span> file.
-                </div>
-              ) : (
-                library.map((rec) => (
-                  <div key={rec.id} className="rounded-xl border border-stone-200 bg-white p-5 mb-4 shadow-sm flex items-center gap-5">
-                    <div className="flex-1 min-w-0">
-                      <div className="font-serif text-lg text-stone-900 truncate">{rec.title}</div>
-                      <div className="text-sm text-stone-500 truncate">{rec.logline}</div>
-                      <div className="text-xs text-stone-400 mt-1">
+          {section === "library" &&
+            (() => {
+              const rec = library.find((r) => r.id === libSel) || null;
+              return (
+                <div>
+                  <SectionTitle kicker="The vault" title={rec ? rec.title : "Library"} />
+                  {libStatus && <div className="text-sm text-stone-500 mb-4">{libStatus}</div>}
+                  {!rec ? (
+                    <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
+                      {library.length === 0 ? (
+                        <>
+                          Nothing in the vault. Save an episode from playback, or import a{" "}
+                          <span className="font-mono text-xs">.studio.json</span> file.
+                        </>
+                      ) : (
+                        "Select an episode from the list on the left."
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
+                      <div className="text-sm text-stone-500 italic mb-2">{rec.logline}</div>
+                      <div className="text-xs text-stone-400 mb-5">
                         saved {new Date(rec.savedAt).toLocaleString()} · {fmtTime(rec.duration || 0)} ·{" "}
                         {rec.sizeMB ?? "?"} MB stems
                       </div>
+                      <div className="flex gap-3">
+                        <button
+                          onClick={() => loadEpisodeRecord(rec.id)}
+                          className="px-4 py-2 rounded-lg bg-amber-700 text-amber-50 text-sm font-semibold hover:bg-amber-800 transition-colors"
+                        >
+                          ▶ Load
+                        </button>
+                        <button
+                          onClick={() => exportEpisodeFile(rec.id)}
+                          className="px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-600 hover:border-amber-600 hover:text-amber-700 transition-colors"
+                        >
+                          ↓ Export
+                        </button>
+                        <button
+                          onClick={() => {
+                            deleteEpisodeRecord(rec.id);
+                            setLibSel(null);
+                          }}
+                          className="px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-400 hover:border-red-400 hover:text-red-600 transition-colors"
+                        >
+                          ✕ Delete
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      onClick={() => loadEpisodeRecord(rec.id)}
-                      className="shrink-0 px-4 py-2 rounded-lg bg-amber-700 text-amber-50 text-sm font-semibold hover:bg-amber-800 transition-colors"
-                    >
-                      ▶ Load
-                    </button>
-                    <button
-                      onClick={() => exportEpisodeFile(rec.id)}
-                      className="shrink-0 px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-600 hover:border-amber-600 hover:text-amber-700 transition-colors"
-                    >
-                      ↓ Export
-                    </button>
-                    <button
-                      onClick={() => deleteEpisodeRecord(rec.id)}
-                      className="shrink-0 px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-400 hover:border-red-400 hover:text-red-600 transition-colors"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
+                  )}
+                </div>
+              );
+            })()}
 
           {/* ----------------------------- SETTINGS ----------------------------- */}
-          {tab === "settings" && (
+          {section === "settings" && (
             <div>
               <SectionTitle kicker="Patch bay" title="Settings" />
               <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
@@ -3280,5 +3797,6 @@ export default function TheStudio() {
         </div>
       </main>
     </div>
+    </SaveTickContext.Provider>
   );
 }
