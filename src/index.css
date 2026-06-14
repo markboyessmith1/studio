@@ -1,1 +1,56 @@
 @import "tailwindcss";
+
+/* Lato everywhere — override Tailwind's sans AND serif tokens so existing
+   font-serif utilities pick it up too. Bold is remapped to semibold (600). */
+@theme {
+  --font-sans: "Lato", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Lato", ui-sans-serif, system-ui, sans-serif;
+  --font-weight-bold: 600;
+}
+
+html,
+body {
+  font-family: "Lato", ui-sans-serif, system-ui, sans-serif;
+}
+b,
+strong {
+  font-weight: 600;
+}
+
+/* World context editor — full-bleed: the editor fills the main area, with a
+   pinned toolbar and the writing surface taking the remaining height and
+   scrolling on overflow. */
+.world-context-editor {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.world-context-editor .mdxeditor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.world-context-editor .mdxeditor-root-contenteditable {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+/* Centered 70ch writing column. Keep markdown typography legible despite
+   Tailwind's preflight reset. */
+.world-context-prose {
+  height: 100%;
+  max-width: 70ch;
+  margin-inline: auto;
+  padding: 2.5rem 1.5rem;
+}
+.world-context-prose h1 { font-size: 1.6rem; font-weight: 600; }
+.world-context-prose h2 { font-size: 1.3rem; font-weight: 600; }
+.world-context-prose h3 { font-size: 1.1rem; font-weight: 600; }
+.world-context-prose ul { list-style: disc; padding-left: 1.5rem; }
+.world-context-prose ol { list-style: decimal; padding-left: 1.5rem; }
+.world-context-prose blockquote {
+  border-left: 3px solid #d6d3d1;
+  padding-left: 1rem;
+  color: #57534e;
+}

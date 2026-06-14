@@ -9,11 +9,17 @@ export default defineConfig(({ command }) => ({
   // honoured). In production builds the app calls api.anthropic.com directly.
   define: { __USE_PROXY__: command === "serve" },
   server: {
+    historyApiFallback: true,
     proxy: {
       "/api/anthropic": {
         target: "https://api.anthropic.com",
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api\/anthropic/, ""),
+      },
+      "/api/openai": {
+        target: "https://api.openai.com",
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/openai/, ""),
       },
     },
   },
