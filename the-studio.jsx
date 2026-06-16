@@ -464,12 +464,22 @@ function buildTimeline(manifest, assets, edits) {
   const sceneMarkers = [];
   let t = 0;
 
-  // The Mix Room's per-clip overrides (time nudge, gain, pan, distance, mute)
-  // are applied on top of the computed auto-layout. The nudge moves the clip
-  // without re-flowing the lines after it.
+  // Category sub-mix levels (Voice / SFX / Ambience) and the voice leveler are
+  // mastering-wide settings; per-clip overrides layer on top of them.
+  const levels = { ...DEFAULT_LEVELS, ...(edits?.levels || {}) };
+  const levelerOn = !!edits?.leveler;
+  const catOf = (key) =>
+    key.startsWith("dlg-") ? "voice" : key.startsWith("sfx-") ? "sfx" : key.startsWith("amb-") || key.startsWith("bed-") ? "ambience" : null;
+
+  // The Mix Room's per-clip overrides (time nudge, gain, pan, distance, mute,
+  // EQ) are applied on top of the computed auto-layout. The nudge moves the
+  // clip without re-flowing the lines after it.
   const applyOv = (p, key) => {
     p.key = key;
     p.pan = 0;
+    p.eq = null;
+    const cat = catOf(key);
+    if (cat) p.volume *= clampNum(levels[cat] ?? 1, 0, 2); // category sub-mix
     const o = edits?.clips?.[key];
     if (!o) return p;
     p.start = Math.max(0, p.start + (o.dt || 0));
@@ -477,6 +487,7 @@ function buildTimeline(manifest, assets, edits) {
     p.volume = o.muted ? 0 : p.volume * (o.gain ?? 1) * (1 - 0.6 * dist);
     p.pan = Math.min(1, Math.max(-1, o.pan || 0));
     p.muted = !!o.muted;
+    p.eq = eqIsFlat(o.eq) ? null : o.eq;
     return p;
   };
 
@@ -537,7 +548,10 @@ function buildTimeline(manifest, assets, edits) {
       const end = start + (dbuf ? dbuf.duration : 0);
       let pl = null;
       if (dbuf) {
-        pl = applyOv({ buffer: dbuf, start, volume: 1, sceneIndex: si }, `dlg-${si}-${li}`);
+        // Voice leveler normalizes every line toward a common loudness before
+        // the category level and any per-clip gain are applied.
+        const baseVol = levelerOn ? levelerGain(dbuf) : 1;
+        pl = applyOv({ buffer: dbuf, start, volume: baseVol, sceneIndex: si }, `dlg-${si}-${li}`);
         placements.dialogue.push(pl);
         if (beds && !pl.muted) duckWindows.push([pl.start, pl.start + dbuf.duration]);
       }
@@ -602,6 +616,67 @@ function buildTimeline(manifest, assets, edits) {
 }
 
 const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
+
+/* ------------------------------- Mastering -------------------------------- */
+
+// Category sub-mix levels (multipliers applied per clip kind) and the per-clip
+// 3-band EQ used by the Mix Room. Defaults are unity / flat so an untouched
+// mix renders exactly as before.
+const DEFAULT_LEVELS = { voice: 1, sfx: 1, ambience: 1 };
+
+// Fixed band centres for the per-track EQ. Low/high are shelves, mid is a
+// gentle peak — enough to warm up, de-mud or brighten a voice or bed.
+const EQ_BANDS = [
+  { k: "low", type: "lowshelf", freq: 180 },
+  { k: "mid", type: "peaking", freq: 1100, q: 0.9 },
+  { k: "high", type: "highshelf", freq: 4200 },
+];
+const eqIsFlat = (eq) => !eq || (!eq.low && !eq.mid && !eq.high);
+
+// Build a serial biquad chain for a clip's EQ. Returns null (no nodes) when the
+// curve is flat so the dry signal passes through untouched.
+function makeEqChain(ctx, eq) {
+  if (eqIsFlat(eq)) return null;
+  let input = null;
+  let prev = null;
+  for (const b of EQ_BANDS) {
+    const db = clampNum(eq[b.k] ?? 0, -15, 15);
+    const f = ctx.createBiquadFilter();
+    f.type = b.type;
+    f.frequency.value = b.freq;
+    if (b.q) f.Q.value = b.q;
+    f.gain.value = db;
+    if (prev) prev.connect(f);
+    else input = f;
+    prev = f;
+  }
+  return { input, output: prev };
+}
+
+// Voice leveler: target RMS that all dialogue is matched toward when the
+// leveler is on (≈ -17 dBFS — a comfortable, consistent spoken level).
+const LEVELER_TARGET = 0.14;
+const _rmsCache = new WeakMap();
+function bufferRms(buf) {
+  if (!buf) return LEVELER_TARGET;
+  if (_rmsCache.has(buf)) return _rmsCache.get(buf);
+  const ch = buf.getChannelData(0);
+  const n = ch.length;
+  const step = Math.max(1, Math.floor(n / 200000)); // sample long clips for speed
+  let sum = 0;
+  let cnt = 0;
+  for (let i = 0; i < n; i += step) {
+    const v = ch[i];
+    sum += v * v;
+    cnt++;
+  }
+  const rms = Math.sqrt(sum / Math.max(1, cnt)) || LEVELER_TARGET;
+  _rmsCache.set(buf, rms);
+  return rms;
+}
+// Gain that brings a dialogue clip to the leveler target, clamped so quiet
+// breaths or hot clips don't get pushed to extremes.
+const levelerGain = (buf) => clampNum(LEVELER_TARGET / Math.max(1e-4, bufferRms(buf)), 0.35, 3);
 
 // Synthesized impulse response: exponentially decaying filtered noise. "tone"
 // sets the one-pole lowpass coefficient — darker rooms swallow highs faster.
@@ -673,17 +748,22 @@ async function renderMix(timeline) {
 
   const buses = (timeline.sceneAcoustics || []).map((ac) => makeSceneBus(ctx, master, ac));
 
-  const playOnce = ({ buffer, start, volume, sceneIndex, pan }) => {
+  const playOnce = ({ buffer, start, volume, sceneIndex, pan, eq }) => {
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     const g = ctx.createGain();
     g.gain.value = volume;
     src.connect(g);
     let tail = g;
+    const eqc = makeEqChain(ctx, eq);
+    if (eqc) {
+      tail.connect(eqc.input);
+      tail = eqc.output;
+    }
     if (pan) {
       const pn = ctx.createStereoPanner();
       pn.pan.value = clampNum(pan, -1, 1);
-      g.connect(pn);
+      tail.connect(pn);
       tail = pn;
     }
     tail.connect(sceneIndex != null && buses[sceneIndex] ? buses[sceneIndex] : master);
@@ -717,10 +797,15 @@ async function renderMix(timeline) {
     g.gain.linearRampToValueAtTime(0.0001, a.end);
     src.connect(g);
     let tail = g;
+    const eqc = makeEqChain(ctx, a.eq);
+    if (eqc) {
+      tail.connect(eqc.input);
+      tail = eqc.output;
+    }
     if (a.pan) {
       const pn = ctx.createStereoPanner();
       pn.pan.value = clampNum(a.pan, -1, 1);
-      g.connect(pn);
+      tail.connect(pn);
       tail = pn;
     }
     tail.connect(master);
@@ -1383,8 +1468,8 @@ function SectionTitle({ kicker, title, action }) {
 // height and scroll inside their active panel instead.
 function ScrollPane({ children }) {
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto">
-      <div className="max-w-3xl mx-auto px-10 py-12">{children}</div>
+    <div className="">
+      <div className="max-w-3xl mx-auto">{children}</div>
     </div>
   );
 }
@@ -1397,13 +1482,18 @@ function ScrollPane({ children }) {
 
 const TabsContext = React.createContext({ value: null, onValueChange: () => {} });
 
-function Tabs({ value, onValueChange, className = "", children }) {
+function Tabs({ value, onValueChange, className = "", pinned = false, children }) {
   return (
     <TabsContext.Provider value={{ value, onValueChange }}>
-      {/* Tab pages fill the main area as a two-row grid: the tab bar pins to
-          the top (auto) row, the active panel takes the remaining row and
-          scrolls. */}
-      <div className={"flex-1 min-h-0 grid grid-rows-[auto_minmax(0,1fr)] gap-y-20 " + className}>{children}</div>
+      {pinned ? (
+        // One scroll container that fills the viewport height; the tab bar inside
+        // sticks to the top while the active panel scrolls beneath it.
+        <div className={"flex-1 min-h-0 overflow-y-auto " + className}>{children}</div>
+      ) : (
+        // Two-row grid: the tab bar pins to the top (auto) row, the active panel
+        // takes the remaining row and scrolls.
+        <div className={"flex-1 min-h-0 grid grid-rows-[auto_minmax(0,1fr)] gap-y-10 " + className}>{children}</div>
+      )}
     </TabsContext.Provider>
   );
 }
@@ -1445,7 +1535,7 @@ function TabsContent({ value, className = "", children }) {
   // The panel is the scrolling grid row; content stays in a centered, padded
   // column to match the rest of the app.
   return (
-    <div role="tabpanel" className={"min-h-0 overflow-y-auto " + className}>
+    <div role="tabpanel" className={"min-h-0 overflow-y-auto pt-5 " + className}>
       <div className="max-w-3xl mx-auto px-10 pb-12">{children}</div>
     </div>
   );
@@ -1957,7 +2047,107 @@ function SpatialPad({ pan = 0, dist = 0, onChange }) {
   );
 }
 
-function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, onSpecialist, specBusy, specNote }) {
+// Smooth (Catmull-Rom → cubic bezier) path through a list of {x,y} points.
+function smoothPath(pts) {
+  if (pts.length < 2) return "";
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i - 1] || pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[i + 2] || pts[i + 1];
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)} ${c2x.toFixed(1)} ${c2y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+// Visual 3-band EQ: drag a band handle up to boost, down to cut. The curve is
+// a smooth interpolation through the three band gains — a readable picture of
+// the tone shaping, written straight into the clip's `eq` override.
+function EqGraph({ eq, onChange }) {
+  const W = 320;
+  const H = 132;
+  const PAD = 12;
+  const MAXDB = 12;
+  const ref = useRef(null);
+  const yOf = (db) => PAD + (1 - (clampNum(db, -MAXDB, MAXDB) + MAXDB) / (2 * MAXDB)) * (H - 2 * PAD);
+  const dbAtClientY = (clientY) => {
+    const r = ref.current.getBoundingClientRect();
+    const t = ((clientY - r.top) / r.height); // 0 top .. 1 bottom in element space
+    return clampNum(MAXDB - t * 2 * MAXDB, -MAXDB, MAXDB);
+  };
+  const drag = (e, k) => {
+    e.preventDefault();
+    const apply = (ev) => onChange({ [k]: +dbAtClientY(ev.clientY).toFixed(1) });
+    apply(e);
+    const mv = (ev) => apply(ev);
+    const up = () => {
+      window.removeEventListener("pointermove", mv);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", mv);
+    window.addEventListener("pointerup", up);
+  };
+  const xOf = (frac) => PAD + frac * (W - 2 * PAD);
+  const handles = [
+    { k: "low", label: "Low", frac: 0.16 },
+    { k: "mid", label: "Mid", frac: 0.5 },
+    { k: "high", label: "High", frac: 0.84 },
+  ];
+  const g = (k) => eq?.[k] || 0;
+  const curve = smoothPath([
+    { x: xOf(0), y: yOf(g("low")) },
+    { x: xOf(0.16), y: yOf(g("low")) },
+    { x: xOf(0.5), y: yOf(g("mid")) },
+    { x: xOf(0.84), y: yOf(g("high")) },
+    { x: xOf(1), y: yOf(g("high")) },
+  ]);
+  const zero = yOf(0);
+  return (
+    <div className="w-full max-w-md">
+      <svg
+        ref={ref}
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full select-none rounded-lg border border-stone-200 bg-gradient-to-b from-stone-50 to-white"
+        style={{ height: H, touchAction: "none" }}
+      >
+        {/* gridlines at ±6 dB and 0 */}
+        {[MAXDB / 2, 0, -MAXDB / 2].map((db) => (
+          <line key={db} x1={PAD} x2={W - PAD} y1={yOf(db)} y2={yOf(db)} stroke="#e7e5e4" strokeWidth="1" />
+        ))}
+        <line x1={PAD} x2={W - PAD} y1={zero} y2={zero} stroke="#d6d3d1" strokeWidth="1" />
+        {/* filled response */}
+        <path d={`${curve} L ${W - PAD} ${zero} L ${PAD} ${zero} Z`} fill="rgba(180,131,42,0.12)" />
+        <path d={curve} fill="none" stroke="#b45309" strokeWidth="2" />
+        {/* band handles */}
+        {handles.map((b) => (
+          <g key={b.k} onPointerDown={(e) => drag(e, b.k)} className="cursor-ns-resize">
+            <line x1={xOf(b.frac)} x2={xOf(b.frac)} y1={PAD} y2={H - PAD} stroke="#e7e5e4" strokeWidth="1" />
+            <circle cx={xOf(b.frac)} cy={yOf(g(b.k))} r="11" fill="transparent" />
+            <circle cx={xOf(b.frac)} cy={yOf(g(b.k))} r="6" fill="#b45309" stroke="#fff" strokeWidth="2" />
+          </g>
+        ))}
+      </svg>
+      <div className="mt-1 flex justify-between px-1">
+        {handles.map((b) => (
+          <span key={b.k} className="text-center" style={{ fontSize: 10 }}>
+            <span className="text-stone-500">{b.label}</span>{" "}
+            <span className="font-mono text-stone-700">
+              {g(b.k) > 0 ? "+" : ""}
+              {g(b.k).toFixed(1)} dB
+            </span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, onSpecialist, specBusy, specNote, onClose }) {
   const manifest = episode.mixedManifest;
   const [pps, setPps] = useState(14);
   const [selKey, setSelKey] = useState(null);
@@ -2102,10 +2292,44 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
     });
   const editCount = Object.keys(mixEdits.clips || {}).length;
 
-  return (
-    <div>
-      <SectionTitle kicker="Spatial mix" title="Mix Room" />
+  /* mastering: category sub-mix levels + voice leveler */
+  const levels = { ...DEFAULT_LEVELS, ...(mixEdits.levels || {}) };
+  const leveler = !!mixEdits.leveler;
+  const setLevel = (cat, v) =>
+    setMixEdits((prev) => ({ ...prev, levels: { ...DEFAULT_LEVELS, ...(prev.levels || {}), [cat]: v } }));
+  const toggleLeveler = () => setMixEdits((prev) => ({ ...prev, leveler: !prev.leveler }));
+  const levelsTouched = leveler || Object.values(levels).some((v) => v !== 1);
+  const canReset = editCount > 0 || levelsTouched;
 
+  /* selected-clip EQ */
+  const selEq = selOv.eq || { low: 0, mid: 0, high: 0 };
+  const setEq = (patch) => setOv({ eq: { ...selEq, ...patch } });
+  const eqActive = !eqIsFlat(selEq);
+
+  const LEVEL_META = [
+    { cat: "voice", label: "Voice", hint: "all dialogue" },
+    { cat: "sfx", label: "SFX", hint: "spot effects" },
+    { cat: "ambience", label: "Ambience", hint: "beds & room tone" },
+  ];
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col bg-stone-50">
+      {/* Full-screen soundstage header */}
+      <div className="flex shrink-0 items-center gap-4 border-b border-stone-200 bg-white px-5 py-3">
+        <div>
+          <div className="text-[11px] font-semibold uppercase tracking-widest text-stone-400">Spatial mix</div>
+          <div className="font-serif text-xl text-stone-900">Mix Room</div>
+        </div>
+        <div className="flex-1" />
+        <button
+          onClick={onClose}
+          className="rounded-lg border border-stone-300 px-4 py-2 text-sm font-medium text-stone-600 transition-colors hover:border-stone-400 hover:text-stone-900"
+        >
+          ✕ Close
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
       {/* transport */}
       <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-sm mb-4 flex items-center gap-4">
         <button
@@ -2117,9 +2341,17 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
         <div className="text-sm font-mono text-stone-600">
           {fmtTime(ptime)} <span className="text-stone-400">/ {fmtTime(episode.buffer.duration)}</span>
         </div>
-        {dirty && (
+        {remixing ? (
+          <span className="text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-800 font-medium animate-pulse">
+            ● Rendering…
+          </span>
+        ) : dirty ? (
           <span className="text-xs px-2 py-1 rounded-full bg-amber-100 text-amber-800 font-medium">
-            edits pending — re-render to hear them
+            Updating mix…
+          </span>
+        ) : (
+          <span className="text-xs px-2 py-1 rounded-full bg-stone-100 text-stone-500 font-medium">
+            ✓ Mix up to date
           </span>
         )}
         <div className="flex-1" />
@@ -2136,11 +2368,11 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
           />
         </div>
         <button
-          onClick={() => setMixEdits({ clips: {} })}
-          disabled={editCount === 0}
+          onClick={() => setMixEdits({ clips: {}, levels: { ...DEFAULT_LEVELS }, leveler: false })}
+          disabled={!canReset}
           className={
             "px-3 py-2 rounded-lg border text-xs font-semibold transition-colors " +
-            (editCount === 0 ? "border-stone-200 text-stone-300" : "border-stone-300 text-stone-600 hover:border-red-400 hover:text-red-600")
+            (!canReset ? "border-stone-200 text-stone-300" : "border-stone-300 text-stone-600 hover:border-red-400 hover:text-red-600")
           }
         >
           Reset all ({editCount})
@@ -2148,13 +2380,77 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
         <button
           onClick={onRerender}
           disabled={remixing}
+          title="Edits re-render automatically — use this to force a re-render"
           className={
-            "px-4 py-2 rounded-lg text-sm font-semibold transition-colors " +
-            (remixing ? "bg-stone-200 text-stone-400" : "bg-amber-700 text-amber-50 hover:bg-amber-800")
+            "px-3 py-2 rounded-lg border text-xs font-semibold transition-colors " +
+            (remixing ? "border-stone-200 text-stone-300" : "border-stone-300 text-stone-600 hover:border-amber-600 hover:text-amber-700")
           }
         >
-          {remixing ? "Rendering…" : "⟳ Re-render mix"}
+          ⟳ Re-render
         </button>
+      </div>
+
+      {/* mastering — category sub-mix levels + voice leveler */}
+      <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-sm mb-4">
+        <div className="text-xs font-semibold uppercase tracking-widest text-stone-500 mb-3">
+          Levels &amp; Mastering{" "}
+          <span className="normal-case font-normal text-stone-400">— balance the stems, then even out every voice</span>
+        </div>
+        <div className="flex flex-wrap items-stretch gap-6">
+          <div className="flex flex-1 flex-wrap gap-5" style={{ minWidth: 280 }}>
+            {LEVEL_META.map(({ cat, label, hint }) => (
+              <div key={cat} className="flex flex-col gap-1" style={{ minWidth: 130 }}>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-xs font-medium text-stone-600">{label}</span>
+                  <span className="text-xs font-mono text-stone-500">{Math.round(levels[cat] * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min="0"
+                  max="1.5"
+                  step="0.05"
+                  value={levels[cat]}
+                  onChange={(e) => setLevel(cat, parseFloat(e.target.value))}
+                  className="accent-amber-600"
+                />
+                <span className="text-stone-400" style={{ fontSize: 10 }}>
+                  {hint}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="flex items-center border-l border-stone-100 pl-6">
+            <button
+              onClick={toggleLeveler}
+              role="switch"
+              aria-checked={leveler}
+              className={
+                "flex items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors " +
+                (leveler ? "border-amber-300 bg-amber-50" : "border-stone-200 bg-white hover:border-stone-300")
+              }
+            >
+              <span
+                className={
+                  "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors " +
+                  (leveler ? "bg-amber-600" : "bg-stone-300")
+                }
+              >
+                <span
+                  className={
+                    "inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform " +
+                    (leveler ? "translate-x-4" : "translate-x-0.5")
+                  }
+                />
+              </span>
+              <span>
+                <span className="block text-xs font-semibold text-stone-700">Voice leveler</span>
+                <span className="block text-stone-400" style={{ fontSize: 10 }}>
+                  match every line to one loudness
+                </span>
+              </span>
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* mix specialist — AI pacing & staging notes */}
@@ -2306,8 +2602,8 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
       <div className="rounded-xl border border-stone-200 bg-white p-5 shadow-sm">
         {!sel ? (
           <div className="text-sm text-stone-400">
-            Select a clip to position it in space. Drag clips horizontally to nudge their timing — the pipeline keeps the
-            underlying sequence, your nudges are layered on top.
+            Select a clip to position it in space, shape its tone with the per-track EQ, and set its level. Drag clips
+            horizontally to nudge their timing — the pipeline keeps the underlying sequence, your edits are layered on top.
           </div>
         ) : (
           <div className="flex gap-6 items-start">
@@ -2348,6 +2644,21 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
                   <span className="text-xs font-mono text-stone-600 w-8 text-right">{(selOv.pan ?? 0).toFixed(2)}</span>
                 </div>
               </div>
+              {/* per-track EQ */}
+              <div className="mt-4">
+                <div className="mb-1.5 flex items-center gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-widest text-stone-500">EQ</span>
+                  {eqActive && (
+                    <button
+                      onClick={() => setOv({ eq: { low: 0, mid: 0, high: 0 } })}
+                      className="text-xs text-stone-400 hover:text-red-600 transition-colors"
+                    >
+                      reset EQ
+                    </button>
+                  )}
+                </div>
+                <EqGraph eq={selEq} onChange={setEq} />
+              </div>
               <div className="flex gap-2 mt-4">
                 <button
                   onClick={() => setOv({ muted: !selOv.muted })}
@@ -2368,6 +2679,7 @@ function MixRoom({ episode, mixEdits, setMixEdits, onRerender, remixing, dirty, 
             </div>
           </div>
         )}
+      </div>
       </div>
     </div>
   );
@@ -3382,22 +3694,16 @@ function Soundstage({
 
 /* --------------------------------- The app -------------------------------- */
 
-const VALID_SECTIONS = ["episodes", "library", "world", "cast", "locations", "settings"];
-const VALID_EP_VIEWS = ["writing", "script", "playback", "mix"];
+const VALID_SECTIONS = ["episodes", "world", "cast", "locations", "settings"];
 
 function parseNavFromPath(pathname) {
   const parts = pathname.replace(/^\//, "").split("/");
   const s = VALID_SECTIONS.includes(parts[0]) ? parts[0] : "episodes";
-  let epSel = "current", epView = "writing";
+  let activeEpisodeId = null;
   let castSel = 0, castView = "dossier";
   let locSel = 0, locView = "overview";
   if (s === "episodes") {
-    if (parts[1] === "history" && parts[2] !== undefined) {
-      const n = parseInt(parts[2], 10);
-      if (!isNaN(n)) epSel = n;
-    } else if (VALID_EP_VIEWS.includes(parts[1])) {
-      epView = parts[1];
-    }
+    if (parts[1]) activeEpisodeId = decodeURIComponent(parts[1]);
   } else if (s === "cast") {
     const n = parseInt(parts[1], 10);
     if (!isNaN(n)) castSel = n;
@@ -3407,14 +3713,12 @@ function parseNavFromPath(pathname) {
     if (!isNaN(n)) locSel = n;
     if (parts[2] === "soundstage") locView = "soundstage";
   }
-  return { section: s, epSel, epView, castSel, castView, locSel, locView };
+  return { section: s, activeEpisodeId, castSel, castView, locSel, locView };
 }
 
-function pathFromNav(section, epSel, epView, castSel, castView, locSel, locView) {
+function pathFromNav(section, activeEpisodeId, castSel, castView, locSel, locView) {
   if (section === "episodes") {
-    if (typeof epSel === "number") return `/episodes/history/${epSel}`;
-    if (epView !== "writing") return `/episodes/${epView}`;
-    return "/episodes";
+    return activeEpisodeId ? `/episodes/${encodeURIComponent(activeEpisodeId)}` : "/episodes";
   }
   if (section === "cast") {
     if (castView !== "dossier") return `/cast/${castSel}/${castView}`;
@@ -3427,43 +3731,1941 @@ function pathFromNav(section, epSel, epView, castSel, castView, locSel, locView)
   return `/${section}`;
 }
 
+/* ===========================================================================
+   EPISODE WORKSPACE — document-first redesign
+   The episode is a living document the writer owns. Structured blocks are
+   inserted with slash commands; AI acts as a collaborator via the Actions menu,
+   inserting focused content and editable review blocks rather than generating a
+   finished episode from a single prompt.
+   ========================================================================= */
+
+const wsUid = () => Math.random().toString(36).slice(2, 9);
+
+// Collision-proof episode id: timestamp + random suffix. A bare Date.now() key
+// lets two episodes minted in the same millisecond clobber each other in the store.
+const mintEpisodeId = () => `ep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+
+const EMPTY_WORKSPACE = { title: "", synopsis: "", blocks: [] };
+
+// Scenes are the top-level container; script, sound design and notes live as
+// children inside a scene. Fold any flat/legacy block list into that shape:
+// each scene starts a container and absorbs the blocks that follow it.
+function nestBlocks(flat) {
+  const out = [];
+  let current = null;
+  for (const b of flat) {
+    if (b.type === "scene") {
+      current = { ...b, children: Array.isArray(b.children) ? b.children : [] };
+      out.push(current);
+    } else {
+      if (!current) {
+        current = newWorkspaceBlock("scene", { name: "" });
+        out.push(current);
+      }
+      current.children.push(b);
+    }
+  }
+  return out;
+}
+
+// Normalize whatever is in saved state into a workspace document.
+function migrateWorkspace(w) {
+  if (!w || typeof w !== "object") return { ...EMPTY_WORKSPACE, blocks: [] };
+  return {
+    title: typeof w.title === "string" ? w.title : "",
+    synopsis: typeof w.synopsis === "string" ? w.synopsis : "",
+    blocks: nestBlocks(Array.isArray(w.blocks) ? w.blocks : []),
+  };
+}
+
+const REVIEW_ROLES = {
+  writer: { label: "AI Writer Review", glyph: "✍", accent: "text-violet-700" },
+  director: { label: "Director Review", glyph: "✎", accent: "text-amber-700" },
+  producer: { label: "Producer Review", glyph: "▰", accent: "text-sky-700" },
+  sound: { label: "Sound Designer Review", glyph: "♪", accent: "text-emerald-700" },
+};
+
+// Tinted treatment for the supporting block types — faded background, saturated
+// label/text in a hue that signals the block's purpose at a glance.
+const WS_BLOCK_STYLES = {
+  sound: { title: "Sound Design", glyph: "♪", bg: "bg-sky-50", label: "text-sky-600", body: "text-sky-900", ph: "placeholder:text-sky-400/70" },
+  director: { title: "Director Notes", glyph: "✎", bg: "bg-emerald-50", label: "text-emerald-600", body: "text-emerald-900", ph: "placeholder:text-emerald-400/70" },
+  producer: { title: "Producer Notes", glyph: "▰", bg: "bg-violet-50", label: "text-violet-600", body: "text-violet-900", ph: "placeholder:text-violet-400/70" },
+  location: { title: "Location", glyph: "⌂", bg: "bg-amber-50", label: "text-amber-600", body: "text-amber-900", ph: "placeholder:text-amber-500/60" },
+};
+
+function newWorkspaceBlock(type, extra = {}) {
+  const base = { id: wsUid(), type };
+  switch (type) {
+    case "location":
+      return { ...base, locationId: "", mood: "", notes: "", ...extra };
+    case "scene":
+      return { ...base, name: "", location: "", intent: "", children: [], ...extra };
+    case "script":
+      return { ...base, lines: [{ id: wsUid(), character: "", delivery: "", text: "" }], ...extra };
+    case "sound":
+      return { ...base, text: "", ...extra };
+    case "director":
+      return { ...base, text: "", ...extra };
+    case "producer":
+      return { ...base, text: "", ...extra };
+    case "review":
+      return { ...base, role: extra.role || "director", text: "", ...extra };
+    case "generated":
+      return { ...base, label: extra.label || "Generated", ...extra };
+    case "separator":
+      return { ...base, ...extra };
+    default:
+      return { ...base, text: "", ...extra };
+  }
+}
+
+// The slash-command / insert palette. Order mirrors the PRD's command list.
+const WS_COMMANDS = [
+  { type: "scene", label: "Scene", glyph: "❖", hint: "Narrative section" },
+  { type: "location", label: "Location", glyph: "⌂", hint: "Physical setting" },
+  { type: "script", label: "Script", glyph: "❝", hint: "Dialogue lines" },
+  { type: "sound", label: "Sound Design", glyph: "♪", hint: "Foley & ambience" },
+  { type: "director", label: "Director Notes", glyph: "✎", hint: "Performance guidance" },
+  { type: "producer", label: "Producer Notes", glyph: "▰", hint: "Production constraints" },
+  { type: "review", label: "Review", glyph: "★", hint: "Editable critique" },
+  { type: "generated", label: "Generated Section", glyph: "✦", hint: "AI content marker" },
+  { type: "separator", label: "Separator", glyph: "—", hint: "Divider" },
+];
+
+// Blocks the writer can insert INSIDE a scene via the / menu. Reviews, the
+// generated-section marker and separators are produced by AI / structure, not
+// hand-inserted, so they're kept out of the palette.
+const WS_CHILD_COMMANDS = WS_COMMANDS.filter(
+  (c) => !["scene", "review", "generated", "separator"].includes(c.type)
+);
+
+// Append one non-scene block's text representation to `lines`.
+function serializeBlockLines(b, lines, locations = []) {
+  switch (b.type) {
+    case "location": {
+      const loc = locations.find((l) => l.id === b.locationId);
+      lines.push("## LOCATION");
+      if (loc) lines.push(loc.name);
+      if (loc?.description) lines.push(loc.description);
+      const mood = loc?.soundstage?.moods?.find((m) => m.id === b.mood);
+      if (mood) lines.push(`Mood: ${mood.name}`);
+      if (b.notes) lines.push(b.notes);
+      break;
+    }
+    case "script":
+      for (const ln of b.lines || []) {
+        if (!ln.character && !ln.text) continue;
+        const d = ln.delivery ? ` [${ln.delivery}]` : "";
+        lines.push(`${(ln.character || "").toUpperCase()}${d}: ${ln.text || ""}`);
+      }
+      break;
+    case "sound":
+      lines.push("## SOUND DESIGN");
+      if (b.text) lines.push(b.text);
+      break;
+    case "director":
+      lines.push("## DIRECTOR NOTES");
+      if (b.text) lines.push(b.text);
+      break;
+    case "producer":
+      lines.push("## PRODUCER NOTES");
+      if (b.text) lines.push(b.text);
+      break;
+    case "review":
+      lines.push(`## ${(REVIEW_ROLES[b.role]?.label || "REVIEW").toUpperCase()}`);
+      if (b.text) lines.push(b.text);
+      break;
+    case "separator":
+      lines.push("---");
+      break;
+    default:
+      break;
+  }
+  lines.push("");
+}
+
+// Render the whole document as plain text for AI context.
+function serializeWorkspace(ws, locations = []) {
+  const lines = [];
+  lines.push(`TITLE: ${ws.title || "(untitled)"}`);
+  if (ws.synopsis) lines.push(`SYNOPSIS: ${ws.synopsis}`);
+  lines.push("");
+  for (const b of ws.blocks) {
+    if (b.type === "scene") {
+      lines.push(`## SCENE: ${b.name || "(untitled scene)"}`);
+      if (b.location) lines.push(`Location: ${b.location}`);
+      if (b.intent) lines.push(b.intent);
+      lines.push("");
+      for (const child of b.children || []) serializeBlockLines(child, lines, locations);
+    } else {
+      serializeBlockLines(b, lines, locations);
+    }
+  }
+  return lines.join("\n").trim();
+}
+
+// Build the shared show-context preamble every workspace AI call receives.
+function workspaceContext(world, cast, locations) {
+  const parts = [];
+  if (world?.context?.trim()) parts.push(`SHOW BIBLE:\n${world.context.trim()}`);
+  if (cast?.length) {
+    parts.push(
+      "CHARACTERS:\n" +
+        cast
+          .map((c) => `- ${c.name}${c.persona ? ` — ${c.persona}` : ""}${c.quirks ? ` (quirks: ${c.quirks})` : ""}`)
+          .join("\n")
+    );
+  }
+  if (locations?.length) {
+    parts.push(
+      "LOCATIONS:\n" +
+        locations.map((l) => `- ${l.name}${l.description ? ` — ${l.description}` : ""}`).join("\n")
+    );
+  }
+  return parts.join("\n\n");
+}
+
+const WS_SCENE_SYSTEM = `You are a collaborating screenwriter inside a single episode document for a serialized fictional audio drama. The writer owns the document; you insert ONE focused scene of dialogue, never rewriting their existing work.
+
+You receive the show context and the current episode document. Write the next scene's dialogue consistent with everything established. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{
+  "scene": "short scene title",
+  "location": "one of the provided location names (or a fitting new one)",
+  "lines": [
+    { "character": "Character Name", "delivery": "brief performance note", "text": "spoken words only" }
+  ]
+}
+Rules: 6–14 lines. "character" must be a name from the provided characters when possible. "text" is ONLY spoken words — no stage directions. Keep "delivery" terse (e.g. "quietly", "barely holding it together"). Honor each character's established voice, the synopsis, and any director/producer notes in the document.`;
+
+const WS_DIALOGUE_SYSTEM = `You are a collaborating screenwriter inside a single episode document for a serialized fictional audio drama. The writer owns the document. You CONTINUE the most recent scene with more dialogue — never rewrite existing lines.
+
+You receive the show context and the current document. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{ "lines": [ { "character": "Character Name", "delivery": "brief note", "text": "spoken words only" } ] }
+Rules: 4–10 lines that flow naturally from the last lines in the document. "text" is ONLY spoken words. Honor established character voices and any notes in the document.`;
+
+const WS_SOUND_SYSTEM = `You are the Sound Designer of a fictional audio drama, collaborating inside an episode document. You receive the show context and the document. Propose the ambient and foley palette for the current setting. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{ "items": [ "distant jazz trio", "glasses clinking", "low crowd murmur" ] }
+Rules: 3–7 concrete sound items — continuous ambiences and discrete foley events drawn from the locations and action in the document. Each item is a short phrase, no sentences.`;
+
+const WS_IMPORT_SYSTEM = `You are a script editor for a fictional audio drama. You are given RAW TEXT — a prose story, a rough script, an outline, a transcript, anything — and you structure it into a producible episode document. You do NOT invent a new story: preserve the source's content, dialogue and meaning; only segment, assign and lightly format it.
+
+You receive the show context (characters and locations) and the raw text. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{
+  "title": "short episode title",
+  "synopsis": "one or two sentence logline",
+  "scenes": [
+    {
+      "name": "short scene title",
+      "location": "a fitting location name (prefer one from the provided locations)",
+      "lines": [
+        { "character": "Character Name", "delivery": "brief performance note or empty string", "text": "spoken words only — no stage directions" }
+      ],
+      "sounds": [ "distant traffic", "door creak" ]
+    }
+  ]
+}
+Rules:
+- Split the text into scenes at clear shifts in location, time or focus.
+- Turn narration/prose dialogue into "lines". "text" is ONLY the spoken words. Put tone/action cues in "delivery" (terse), never in "text".
+- "character" must match a provided character name when the speaker is identifiable; otherwise use a sensible name from the text (e.g. "Narrator", "Stranger"). Keep names consistent across scenes.
+- "sounds": 0–6 concrete ambience/foley items implied by the scene. Short phrases only.
+- Keep every scene's dialogue faithful to the source. Do not pad or rewrite beyond formatting.`;
+
+function workspaceReviewSystem(role) {
+  const persona = {
+    writer:
+      "You are a seasoned Script Editor (AI Writer). Critique structure, pacing of the prose, dialogue believability, character consistency and clarity of intent.",
+    director:
+      "You are the Director. Critique performance, emotional transitions, pacing and dramatic beats — where moments need silence, build or restraint.",
+    producer:
+      "You are the Producer. Critique runtime, scope, cast size and production feasibility. Estimate rough runtime from the dialogue and flag anything over target.",
+    sound:
+      "You are the Sound Designer. Critique atmosphere, ambience and audio richness — where scenes lack a supporting sound layer or environmental texture.",
+  }[role];
+  return `${persona}
+
+You are reviewing a single episode document for a serialized fictional audio drama. Give a SHORT, actionable critique the writer can act on — 2 to 4 specific observations, each with a concrete suggestion. Refer to scenes by name. Do NOT rewrite the script; only advise. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{ "review": "your critique as a few short paragraphs or bullet lines of markdown" }`;
+}
+
+// Map the workspace document into the legacy writers'-room script shape so the
+// existing audio pipeline (director → producer → foley → mix) can run on it.
+function workspaceToScript(ws, cast, locations) {
+  const findLoc = (name) => {
+    const n = (name || "").toLowerCase().trim();
+    return (
+      locations.find((l) => l.name.toLowerCase() === n) ||
+      locations.find((l) => n && l.name.toLowerCase().includes(n)) ||
+      locations[0]
+    );
+  };
+  const findChar = (name) => resolveCharacter(cast, name);
+
+  const scenes = [];
+  let idx = 0;
+  for (const sceneBlock of ws.blocks) {
+    if (sceneBlock.type !== "scene") continue;
+    idx += 1;
+    // A scene's location comes from its selector, or a Location child within it
+    // (which references a predefined location by id).
+    const childLocId = (sceneBlock.children || []).find((c) => c.type === "location" && c.locationId)?.locationId;
+    const resolved = childLocId ? locations.find((l) => l.id === childLocId) : findLoc(sceneBlock.location);
+    const current = {
+      id: `scene-${idx}`,
+      location: (resolved || locations[0])?.id || "",
+      characters: [],
+      word_budget: 350,
+      lines: [],
+    };
+    for (const child of sceneBlock.children || []) {
+      if (child.type !== "script") continue;
+      for (const ln of child.lines || []) {
+        if (!ln.text?.trim()) continue;
+        const ch = findChar(ln.character);
+        const cid = ch?.id || (ln.character || "").trim();
+        if (cid && !current.characters.includes(cid)) current.characters.push(cid);
+        current.lines.push({
+          character: cid,
+          text: ln.text.trim(),
+          direction: ln.delivery?.trim() || "",
+        });
+      }
+    }
+    scenes.push(current);
+  }
+  const usable = scenes.filter((s) => s.lines.length > 0);
+  return {
+    title: ws.title || "Untitled Episode",
+    logline: ws.synopsis || "",
+    scenes: usable,
+  };
+}
+
+// Strip [bracketed] delivery cues out of the spoken text, and pull the cue text
+// out separately (for display / the director note).
+// Inline sound effects: writers drop (door slam) anywhere in a line. The tag is
+// stripped from the spoken text and turned into an SFX that plays in parallel
+// with the line (under_line), not in series.
+const INLINE_SFX_RE = /\(([^)]+)\)/g;
+const stripCue = (text) =>
+  (text || "").replace(/\[[^\]]+\]/g, "").replace(INLINE_SFX_RE, "").replace(/\s+/g, " ").trim();
+const cueOf = (text, fallback) => {
+  const m = (text || "").match(/\[([^\]]+)\]/g);
+  return (m ? m.map((s) => s.slice(1, -1)).join("; ") : "") || (fallback || "");
+};
+function inlineSfxTags(text) {
+  const out = [];
+  let m;
+  INLINE_SFX_RE.lastIndex = 0;
+  while ((m = INLINE_SFX_RE.exec(text || ""))) {
+    const prompt = m[1].trim();
+    if (prompt) out.push(prompt);
+  }
+  return out;
+}
+
+// The episode's SFX "bank": every distinct sound prompt already written into the
+// document (Sound blocks + inline tags), ranked by how often it's used so the
+// most-reached-for effects surface first in the inline picker.
+function collectSfxBank(ws) {
+  const counts = new Map();
+  const bump = (p) => {
+    const k = (p || "").trim();
+    if (k) counts.set(k, (counts.get(k) || 0) + 1);
+  };
+  for (const b of ws?.blocks || []) {
+    if (b.type !== "scene") continue;
+    for (const c of b.children || []) {
+      if (c.type === "sound") (c.text || "").split("\n").forEach(bump);
+      else if (c.type === "script") for (const ln of c.lines || []) inlineSfxTags(ln.text).forEach(bump);
+    }
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([p]) => p);
+}
+
+// Simple-mode manifest: build a render-ready manifest straight from the workspace
+// document — plain TTS for each dialogue line + an SFX cue for each Sound Design
+// item, no LLM director/producer/mixer. The same manifest feeds buildTimeline,
+// renderMix and the Mix Room. Also returns lineRefs mapping "sceneIndex-lineIndex"
+// to the editor's block/line ids so playback can highlight the live document.
+function workspaceToManifest(ws, cast, locations) {
+  const findLoc = (name) => {
+    const n = (name || "").toLowerCase().trim();
+    return (
+      locations.find((l) => l.name.toLowerCase() === n) ||
+      locations.find((l) => n && l.name.toLowerCase().includes(n)) ||
+      null
+    );
+  };
+  const scenes = [];
+  const lineRefs = {};
+  let idx = 0;
+  for (const sceneBlock of ws.blocks) {
+    if (sceneBlock.type !== "scene") continue;
+    const si = scenes.length;
+    idx += 1;
+    const childLoc = (sceneBlock.children || []).find((c) => c.type === "location" && c.locationId);
+    const resolved = childLoc
+      ? locations.find((l) => l.id === childLoc.locationId)
+      : findLoc(sceneBlock.location);
+    const locName = resolved?.name || sceneBlock.location || `Scene ${idx}`;
+    const lines = [];
+    const sfx = []; // sound-block cues, anchored positionally after counting lines
+    const inlineSfx = []; // @() tags, already anchored to their own line
+    for (const child of sceneBlock.children || []) {
+      if (child.type === "script") {
+        for (const ln of child.lines || []) {
+          const tags = inlineSfxTags(ln.text);
+          const text = stripCue(ln.text);
+          if (!text) {
+            // Sound-only line: play under the previous spoken line so it still
+            // runs in parallel, or open the scene if nothing precedes it.
+            for (const p of tags) {
+              if (lines.length > 0) inlineSfx.push({ prompt: p, duration_s: 3, volume: 0.6, anchor: { type: "under_line", line: lines.length - 1 } });
+              else sfx.push({ prompt: p, duration_s: 3, volume: 0.6, _at: 0 });
+            }
+            continue;
+          }
+          const ch = resolveCharacter(cast, ln.character);
+          const lineIndex = lines.length;
+          lineRefs[`${si}-${lineIndex}`] = { sceneBlockId: sceneBlock.id, lineId: ln.id };
+          lines.push({ character: ch?.name || (ln.character || "").trim() || "—", text, direction: cueOf(ln.text, ln.delivery) });
+          // Inline tags play in parallel with their line.
+          for (const p of tags) inlineSfx.push({ prompt: p, duration_s: 3, volume: 0.6, anchor: { type: "under_line", line: lineIndex } });
+        }
+      } else if (child.type === "sound") {
+        const at = lines.length;
+        for (const item of (child.text || "").split("\n").map((s) => s.trim()).filter(Boolean))
+          sfx.push({ prompt: item, duration_s: 3, volume: 0.7, _at: at });
+      }
+    }
+    const total = lines.length;
+    const placedSfx = [];
+    for (const s of sfx) {
+      if (total === 0) continue; // no dialogue line to anchor against
+      s.anchor = s._at >= total ? { type: "after_line", line: total - 1 } : { type: "before_line", line: s._at };
+      delete s._at;
+      placedSfx.push(s);
+    }
+    placedSfx.push(...inlineSfx);
+    // Location ambience bed: a baked soundstage loop (if the location has one) or
+    // the location's ambience prompt. Resolved at generation time from locationId.
+    scenes.push({
+      id: `scene-${idx}`,
+      location: locName,
+      locationId: resolved?.id || null,
+      ambience: resolved?.ambience ? { prompt: resolved.ambience, volume: 0.25 } : null,
+      lines,
+      sfx: placedSfx,
+    });
+  }
+  return { manifest: { title: ws.title || "Untitled Episode", logline: ws.synopsis || "", scenes }, lineRefs };
+}
+
+// Reconstruct an editable workspace document from a manifest — used when opening
+// a legacy episode record that has no stored `blocks`.
+function manifestToWorkspaceBlocks(manifest) {
+  return (manifest?.scenes || []).map((sc) => {
+    const children = [];
+    if (sc.lines?.length)
+      children.push({
+        id: wsUid(),
+        type: "script",
+        lines: sc.lines.map((l) => ({
+          id: wsUid(),
+          character: l.character || "",
+          delivery: "",
+          text: l.direction ? `[${l.direction}] ${l.text}` : l.text || "",
+        })),
+      });
+    if (sc.sfx?.length)
+      children.push({ id: wsUid(), type: "sound", text: sc.sfx.map((s) => s.prompt).join("\n") });
+    return { id: wsUid(), type: "scene", name: sc.id || "", location: sc.location || "", intent: "", children };
+  });
+}
+
+// The content signature of everything in the document that affects audio, used to
+// flag a rendered episode as stale after the writer edits the script.
+const workspaceAudioSig = (ws, cast, locations) => {
+  const { manifest } = workspaceToManifest(ws, cast, locations);
+  return hashKey(
+    manifest.scenes.map((s) => ({
+      loc: s.locationId || s.location || "",
+      amb: s.ambience?.prompt || "",
+      l: s.lines.map((x) => `${x.character}:${x.text}`),
+      f: s.sfx.map((x) => `${x.prompt}@${x.anchor ? x.anchor.type + x.anchor.line : ""}`),
+    }))
+  );
+};
+
+// Shared by every inline audio control in the document: clip readiness, single
+// clip generate/preview, and the id of the line currently playing in the transport.
+const WorkspaceAudioContext = React.createContext(null);
+
+// Web Audio player for a single rendered episode buffer — drives the workspace
+// transport (play/pause/seek + a clock the document highlights against).
+function useBufferPlayer(buffer) {
+  const [playing, setPlaying] = useState(false);
+  const [time, setTime] = useState(0);
+  const ctxRef = useRef(null);
+  const srcRef = useRef(null);
+  const offRef = useRef(0);
+  const startRef = useRef(0);
+  const rafRef = useRef(null);
+  const duration = buffer?.duration || 0;
+
+  const stop = () => {
+    if (srcRef.current) {
+      try { srcRef.current.stop(); } catch (e) {}
+      srcRef.current = null;
+    }
+    cancelAnimationFrame(rafRef.current);
+  };
+  useEffect(() => () => { stop(); ctxRef.current?.close?.().catch(() => {}); }, []);
+  useEffect(() => { stop(); offRef.current = 0; setTime(0); setPlaying(false); }, [buffer]); // eslint-disable-line
+
+  const tick = () => {
+    const ctx = ctxRef.current;
+    if (ctx && srcRef.current) {
+      const t = Math.min(duration, ctx.currentTime - startRef.current);
+      setTime(t);
+      if (t >= duration) { stop(); setPlaying(false); offRef.current = 0; setTime(0); return; }
+      rafRef.current = requestAnimationFrame(tick);
+    }
+  };
+  const playFrom = (off) => {
+    if (!buffer) return;
+    if (!ctxRef.current) ctxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = ctxRef.current;
+    if (ctx.state === "suspended") ctx.resume();
+    stop();
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    src.start(0, Math.max(0, Math.min(off, duration - 0.01)));
+    srcRef.current = src;
+    startRef.current = ctx.currentTime - off;
+    offRef.current = off;
+    setPlaying(true);
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(tick);
+  };
+  const pause = () => {
+    const ctx = ctxRef.current;
+    if (ctx && srcRef.current) offRef.current = ctx.currentTime - startRef.current;
+    stop();
+    setPlaying(false);
+  };
+  const toggle = () => (playing ? pause() : playFrom(offRef.current));
+  const seek = (t) => { offRef.current = t; setTime(t); if (playing) playFrom(t); };
+  return { playing, time, duration, toggle, seek };
+}
+
+/* ----------------------------- Workspace UI bits -------------------------- */
+
+// Auto-growing borderless textarea used throughout the document editor.
+function WSText({ value, onChange, placeholder, className = "", onKeyDown }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) {
+      el.style.height = "auto";
+      el.style.height = el.scrollHeight + "px";
+    }
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={onKeyDown}
+      className={"w-full resize-none bg-transparent outline-none placeholder:text-stone-400 " + className}
+    />
+  );
+}
+
+// Render script text with [bracketed] delivery cues highlighted green and
+// (inline sound) tags highlighted sky-blue.
+function renderBracketHighlight(text) {
+  if (!text) return null;
+  return text.split(/(\[[^\]]*\]|\([^)]*\))/g).map((p, i) =>
+    /^\[[^\]]*\]$/.test(p) ? (
+      <span key={i} className="font-medium text-emerald-600">
+        {p}
+      </span>
+    ) : /^\([^)]*\)$/.test(p) ? (
+      <span key={i} className="font-medium text-sky-600">
+        {p}
+      </span>
+    ) : (
+      <span key={i}>{p}</span>
+    )
+  );
+}
+
+// Spoken-line editor: a transparent textarea over a highlighted backdrop so
+// [delivery] cues read green and (sound) tags read blue while staying editable.
+// Typing "(" opens an SFX picker fed by the episode's sound bank.
+function ScriptLineText({ value, onChange, placeholder, suggestions }) {
+  const shared = "w-full font-sans text-[15px] leading-relaxed whitespace-pre-wrap break-words p-0 border-0 m-0";
+  const taRef = useRef(null);
+  const [menu, setMenu] = useState(null); // { open: index of "(", query } | null
+  const [hi, setHi] = useState(0);
+  const bank = suggestions || [];
+
+  // The active "(" context: the nearest "(" before the caret with no ")" after
+  // it yet — that's an open tag the writer is filling in.
+  const menuFor = (text, caret) => {
+    const upto = text.slice(0, caret);
+    const open = upto.lastIndexOf("(");
+    if (open === -1) return null;
+    if (upto.slice(open + 1).includes(")")) return null;
+    return { open, query: upto.slice(open + 1) };
+  };
+
+  const sync = (text, caret) => {
+    if (!bank.length) return setMenu(null);
+    setMenu(menuFor(text, caret));
+    setHi(0);
+  };
+
+  const filtered = React.useMemo(() => {
+    if (!menu) return [];
+    const q = menu.query.trim().toLowerCase();
+    return (q ? bank.filter((s) => s.toLowerCase().includes(q)) : bank).slice(0, 8);
+  }, [menu, bank]);
+
+  const accept = (prompt) => {
+    const el = taRef.current;
+    const caret = el ? el.selectionStart : value.length;
+    const before = value.slice(0, menu.open + 1); // up to and including "("
+    const after = value.slice(caret);
+    const insert = prompt + (after.startsWith(")") ? "" : ")");
+    onChange(before + insert + after);
+    setMenu(null);
+    const pos = (before + insert).length + (after.startsWith(")") ? 1 : 0);
+    requestAnimationFrame(() => {
+      if (el) {
+        el.focus();
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  const onKeyDown = (e) => {
+    if (!menu || !filtered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setHi((h) => (h + 1) % filtered.length);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setHi((h) => (h - 1 + filtered.length) % filtered.length);
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      accept(filtered[hi]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setMenu(null);
+    }
+  };
+
+  return (
+    <div className="relative w-full">
+      <div aria-hidden className={shared + " pointer-events-none text-stone-800"}>
+        {value ? renderBracketHighlight(value) : "​"}
+        {value.endsWith("\n") ? "​" : ""}
+      </div>
+      <textarea
+        ref={taRef}
+        rows={1}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => {
+          onChange(e.target.value);
+          sync(e.target.value, e.target.selectionStart);
+        }}
+        onKeyDown={onKeyDown}
+        onClick={(e) => sync(value, e.target.selectionStart)}
+        onKeyUp={(e) => {
+          if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) sync(value, e.target.selectionStart);
+        }}
+        onBlur={() => setTimeout(() => setMenu(null), 120)}
+        className={shared + " absolute inset-0 resize-none overflow-hidden bg-transparent text-transparent caret-stone-800 outline-none placeholder:text-stone-400"}
+      />
+      {menu && filtered.length > 0 && (
+        <div className="absolute left-0 top-full z-30 mt-1 w-64 overflow-hidden rounded-lg border border-stone-200 bg-white py-1 shadow-lg">
+          <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-widest text-stone-400">Sound bank</div>
+          {filtered.map((s, i) => (
+            <button
+              key={s}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                accept(s);
+              }}
+              onMouseEnter={() => setHi(i)}
+              className={
+                "flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm transition-colors " +
+                (i === hi ? "bg-stone-100 text-stone-900" : "text-stone-600")
+              }
+            >
+              <span className="text-sky-500">♪</span>
+              <span className="truncate">{s}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Character picker for a script line. The name reads as a ghost button; clicking
+// it opens a shadcn-style command popover to search the cast or create a new
+// name. No chrome until interacted with — the name is just text in the document.
+function ScriptCharacterSelect({ value, onChange, cast }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const ref = useRef(null);
+  const names = [...new Set((cast || []).map((c) => c.name).filter(Boolean))];
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const q = query.trim();
+  const filtered = names.filter((n) => !q || n.toLowerCase().includes(q.toLowerCase()));
+  const exact = names.some((n) => n.toLowerCase() === q.toLowerCase());
+  const pick = (v) => {
+    onChange(v);
+    setOpen(false);
+    setQuery("");
+  };
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className={
+          "max-w-full truncate rounded-md px-1.5 py-1 text-left text-[13px] font-semibold transition-colors hover:bg-stone-100 " +
+          (value ? "text-stone-800" : "text-stone-400")
+        }
+        title="Set character"
+      >
+        {value || "Character"}
+      </button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-56 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg">
+          <div className="border-b border-stone-100 px-2 py-1.5">
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (filtered.length) pick(filtered[0]);
+                  else if (q) pick(q);
+                }
+              }}
+              placeholder="Search or create…"
+              className="w-full bg-transparent px-1 py-0.5 text-sm text-stone-700 outline-none placeholder:text-stone-400"
+            />
+          </div>
+          <div className="max-h-56 overflow-y-auto py-1">
+            {filtered.map((n) => (
+              <button
+                key={n}
+                onClick={() => pick(n)}
+                className={
+                  "flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-stone-100 " +
+                  (n === value ? "bg-stone-200 font-medium text-stone-900" : "text-stone-700")
+                }
+              >
+                <span className="truncate">{n}</span>
+                {n === value && <span className="text-stone-400">✓</span>}
+              </button>
+            ))}
+            {q && !exact && (
+              <button
+                onClick={() => pick(q)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-amber-700 hover:bg-stone-100"
+              >
+                <span className="text-stone-400">+</span>
+                <span className="truncate">Create “{q}”</span>
+              </button>
+            )}
+            {filtered.length === 0 && !q && (
+              <div className="px-3 py-2 text-xs text-stone-400">No cast yet — type a name to create one.</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Location picker for a scene — a ghost chip that opens a command popover of the
+// show's locations, or lets the writer name a new one inline.
+function SceneLocationSelect({ value, onChange, locations }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const ref = useRef(null);
+  const names = [...new Set((locations || []).map((l) => l.name).filter(Boolean))];
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const q = query.trim();
+  const filtered = names.filter((n) => !q || n.toLowerCase().includes(q.toLowerCase()));
+  const exact = names.some((n) => n.toLowerCase() === q.toLowerCase());
+  const pick = (v) => {
+    onChange(v);
+    setOpen(false);
+    setQuery("");
+  };
+
+  return (
+    <div ref={ref} className="relative inline-block">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className={
+          "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-stone-100 " +
+          (value ? "text-stone-600" : "text-stone-400")
+        }
+        title="Set location"
+      >
+        <span>⌂</span>
+        {value || "Set location"}
+      </button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-60 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg">
+          <div className="border-b border-stone-100 px-2 py-1.5">
+            <input
+              autoFocus
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (filtered.length) pick(filtered[0]);
+                  else if (q) pick(q);
+                }
+              }}
+              placeholder="Search or create…"
+              className="w-full bg-transparent px-1 py-0.5 text-sm text-stone-700 outline-none placeholder:text-stone-400"
+            />
+          </div>
+          <div className="max-h-56 overflow-y-auto py-1">
+            {filtered.map((n) => (
+              <button
+                key={n}
+                onClick={() => pick(n)}
+                className={
+                  "flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-stone-100 " +
+                  (n === value ? "bg-stone-200 font-medium text-stone-900" : "text-stone-700")
+                }
+              >
+                <span className="truncate">{n}</span>
+                {n === value && <span className="text-stone-400">✓</span>}
+              </button>
+            ))}
+            {q && !exact && (
+              <button
+                onClick={() => pick(q)}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-amber-700 hover:bg-stone-100"
+              >
+                <span className="text-stone-400">+</span>
+                <span className="truncate">Create “{q}”</span>
+              </button>
+            )}
+            {filtered.length === 0 && !q && (
+              <div className="px-3 py-2 text-xs text-stone-400">No locations yet — type a name to create one.</div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Generic ghost-button → command popover for picking one value from a fixed
+// list of { value, label } options. No free text — selection only.
+function WSPopoverSelect({ value, options, onPick, placeholder = "Select…", icon, search = true, triggerClass = "", emptyText = "Nothing to choose" }) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  const q = query.trim().toLowerCase();
+  const filtered = options.filter((o) => !q || o.label.toLowerCase().includes(q));
+  const sel = options.find((o) => o.value === value);
+  const pick = (v) => {
+    onPick(v);
+    setOpen(false);
+    setQuery("");
+  };
+  return (
+    <div ref={ref} className="relative inline-block">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className={
+          "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-colors " +
+          (sel ? "" : "opacity-70 ") +
+          triggerClass
+        }
+      >
+        {icon && <span>{icon}</span>}
+        {sel ? sel.label : placeholder}
+        <span className="text-[10px] opacity-60">▾</span>
+      </button>
+      {open && (
+        <div className="absolute left-0 z-30 mt-1 w-56 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg">
+          {search && (
+            <div className="border-b border-stone-100 px-2 py-1.5">
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && filtered.length) {
+                    e.preventDefault();
+                    pick(filtered[0].value);
+                  }
+                }}
+                placeholder="Search…"
+                className="w-full bg-transparent px-1 py-0.5 text-sm text-stone-700 outline-none placeholder:text-stone-400"
+              />
+            </div>
+          )}
+          <div className="max-h-56 overflow-y-auto py-1">
+            {filtered.map((o) => (
+              <button
+                key={o.value}
+                onClick={() => pick(o.value)}
+                className={
+                  "flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-stone-100 " +
+                  (o.value === value ? "bg-stone-200 font-medium text-stone-900" : "text-stone-700")
+                }
+              >
+                <span className="truncate">{o.label}</span>
+                {o.value === value && <span className="text-stone-400">✓</span>}
+              </button>
+            ))}
+            {filtered.length === 0 && <div className="px-3 py-2 text-xs text-stone-400">{emptyText}</div>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Shared popover of insertable blocks. Used by the inline "+" buttons and the
+// trailing slash composer. `filter` narrows the list (slash-command typing).
+function WSInsertMenu({ filter = "", onPick, onClose, commands = WS_COMMANDS }) {
+  const q = filter.trim().toLowerCase();
+  const items = commands.filter((c) => !q || c.label.toLowerCase().includes(q) || c.type.includes(q));
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose?.();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  if (items.length === 0)
+    return (
+      <div className="absolute z-30 mt-1 w-64 rounded-xl border border-stone-200 bg-white p-3 text-sm text-stone-400 shadow-lg">
+        No matching block
+      </div>
+    );
+  return (
+    <div className="absolute z-30 mt-1 w-64 overflow-hidden rounded-xl border border-stone-200 bg-white py-1 shadow-lg">
+      {items.map((c) => (
+        <button
+          key={c.type}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            onPick(c.type);
+          }}
+          className="flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-stone-100"
+        >
+          <span className="flex h-6 w-6 items-center justify-center rounded-md bg-stone-100 text-stone-500">
+            {c.glyph}
+          </span>
+          <span className="flex-1">
+            <span className="block text-sm text-stone-800">{c.label}</span>
+            <span className="block text-xs text-stone-400">{c.hint}</span>
+          </span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// The "+" gutter button that opens the insert menu at a given position.
+function WSAddButton({ onPick, commands }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+  return (
+    <div ref={ref} className="relative">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="flex h-6 w-6 items-center justify-center rounded-md text-stone-300 transition-colors hover:bg-stone-100 hover:text-stone-600"
+        title="Insert block"
+      >
+        +
+      </button>
+      {open && (
+        <WSInsertMenu
+          commands={commands}
+          onClose={() => setOpen(false)}
+          onPick={(t) => {
+            setOpen(false);
+            onPick(t);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+// Hover toolbar shown on the left gutter of every block.
+function WSBlockShell({ children, onInsertAfter, onMoveUp, onMoveDown, onDelete, glyph, label, commands }) {
+  return (
+    <div className="group relative -mx-3 rounded-lg px-2 py-2 transition-colors hover:bg-stone-50/70">
+      <div className="absolute -left-16 top-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+        <WSAddButton onPick={onInsertAfter} commands={commands} />
+        <div className="flex flex-col">
+          <button onClick={onMoveUp} className="h-3 leading-none text-stone-300 hover:text-stone-600" title="Move up">▴</button>
+          <button onClick={onMoveDown} className="h-3 leading-none text-stone-300 hover:text-stone-600" title="Move down">▾</button>
+        </div>
+        <button onClick={onDelete} className="text-stone-300 hover:text-red-500" title="Delete block">×</button>
+      </div>
+      {label && (
+        <div className="mb-1 flex items-center gap-2 text-xs font-semibold uppercase tracking-widest text-stone-400">
+          <span>{glyph}</span>
+          {label}
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
+// Inline ♪/▶ control on a script line or sound item. Reads the shared workspace
+// audio context: shows generate (♪) when no clip is cached, play (▶) when ready,
+// and a spinner while ElevenLabs is working. Quietly hidden when there's no
+// audio context (e.g. read-only contexts) or nothing to generate yet.
+function WSClipButton({ sig, disabled, onClick, title, small }) {
+  const audio = React.useContext(WorkspaceAudioContext);
+  if (!audio) return null;
+  const ready = !!sig && audio.isReady(sig);
+  const working = !!sig && audio.workingSig === sig;
+  const playing = !!sig && audio.playingSig === sig;
+  const glyph = working ? "◌" : playing ? "❚❚" : ready ? "▶" : "♪";
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled || working}
+      title={title || (ready ? "Play" : "Generate audio")}
+      className={
+        "shrink-0 flex items-center justify-center rounded-md transition-colors disabled:opacity-30 " +
+        (small ? "h-6 w-6 text-xs " : "h-7 w-7 text-sm ") +
+        (working ? "text-amber-600 animate-pulse " : ready ? "text-amber-700 hover:bg-amber-100 " : "text-stone-400 hover:bg-stone-100 hover:text-amber-700 ")
+      }
+    >
+      {glyph}
+    </button>
+  );
+}
+
+function WorkspaceBlock({ block, cast, locations, commands = WS_CHILD_COMMANDS, onChange, onInsertAfter, onMoveUp, onMoveDown, onDelete }) {
+  const set = (patch) => onChange({ ...block, ...patch });
+  const audio = React.useContext(WorkspaceAudioContext);
+  const generatedBadge = block.generated ? (
+    <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+      ✦ generated
+    </span>
+  ) : null;
+
+  const shell = (label, glyph, body) => (
+    <WSBlockShell
+      commands={commands}
+      onInsertAfter={onInsertAfter}
+      onMoveUp={onMoveUp}
+      onMoveDown={onMoveDown}
+      onDelete={onDelete}
+      glyph={glyph}
+      label={
+        label ? (
+          <>
+            {label}
+            {generatedBadge}
+          </>
+        ) : null
+      }
+    >
+      {body}
+    </WSBlockShell>
+  );
+
+  // Tinted card for the supporting block types (sound / notes / location).
+  const noteCard = (style, body) =>
+    shell(
+      null,
+      style.glyph,
+      <div className={"rounded-lg px-4 py-3 " + style.bg}>
+        <div className={"mb-1.5 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest " + style.label}>
+          <span>{style.glyph}</span> {style.title} {generatedBadge}
+        </div>
+        {body}
+      </div>
+    );
+
+  switch (block.type) {
+    case "location": {
+      const loc = (locations || []).find((l) => l.id === block.locationId) || null;
+      const moods = loc?.soundstage?.moods || [];
+      const amberTrigger = "text-amber-800 hover:bg-amber-100";
+      return noteCard(
+        WS_BLOCK_STYLES.location,
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <WSPopoverSelect
+              value={block.locationId}
+              options={(locations || []).map((l) => ({ value: l.id, label: l.name || "Untitled" }))}
+              onPick={(v) => set({ locationId: v, mood: "" })}
+              placeholder="Select location"
+              icon="⌂"
+              triggerClass={amberTrigger}
+              emptyText="No locations in the library yet."
+            />
+            {loc && moods.length > 0 && (
+              <>
+                <span className="text-amber-300">·</span>
+                <WSPopoverSelect
+                  value={block.mood}
+                  options={moods.map((m) => ({ value: m.id, label: m.name || "Mood" }))}
+                  onPick={(v) => set({ mood: v })}
+                  placeholder="Mood"
+                  icon="◐"
+                  search={false}
+                  triggerClass={amberTrigger}
+                />
+              </>
+            )}
+          </div>
+          {loc?.description && <div className="text-xs italic text-amber-700/80">{loc.description}</div>}
+          <WSText
+            value={block.notes}
+            onChange={(v) => set({ notes: v })}
+            placeholder="Further notes for this setting…"
+            className="text-sm leading-relaxed text-amber-800"
+          />
+        </div>
+      );
+    }
+    case "script": {
+      const lines = block.lines || [];
+      const updateLine = (i, patch) => set({ lines: lines.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
+      const insertLineAfter = (i) => {
+        const next = lines.slice();
+        next.splice(i + 1, 0, { id: wsUid(), character: "", delivery: "", text: "" });
+        set({ lines: next });
+      };
+      const moveLine = (i, dir) => {
+        const j = i + dir;
+        if (j < 0 || j >= lines.length) return;
+        const next = lines.slice();
+        [next[i], next[j]] = [next[j], next[i]];
+        set({ lines: next });
+      };
+      const deleteLine = (i) => set({ lines: lines.filter((_, j) => j !== i) });
+      return shell(
+        null,
+        "❝",
+        <div>
+          {generatedBadge && <div className="mb-2">{generatedBadge}</div>}
+          <div className="space-y-3">
+            {lines.map((ln, i) => {
+              const lineSig =
+                audio && ln.character && stripCue(ln.text)
+                  ? audio.dialogueSig({ character: ln.character, text: stripCue(ln.text) })
+                  : null;
+              const sfxTags = inlineSfxTags(ln.text);
+              const isActive = audio && audio.activeLineId === ln.id;
+              return (
+                <div
+                  key={ln.id}
+                  ref={isActive ? audio.activeRef : null}
+                  className={
+                    "group/line grid grid-cols-3 items-start gap-4 rounded-md transition-colors " +
+                    (isActive ? "bg-stone-200" : "")
+                  }
+                >
+                  <div className="col-span-1">
+                    <ScriptCharacterSelect
+                      value={ln.character}
+                      cast={cast}
+                      onChange={(v) => updateLine(i, { character: v })}
+                    />
+                  </div>
+                  <div className="col-span-2 pt-1">
+                    <div className="flex items-start gap-2">
+                    <ScriptLineText
+                      value={ln.text}
+                      onChange={(v) => updateLine(i, { text: v })}
+                      suggestions={audio?.sfxBank}
+                      placeholder="What the character says… [brackets] for delivery cues, (sound) for effects"
+                    />
+                    {audio && (
+                      <WSClipButton
+                        sig={lineSig}
+                        disabled={!lineSig}
+                        onClick={() =>
+                          audio.isReady(lineSig)
+                            ? audio.play(lineSig)
+                            : audio.generate("dialogue", { line: { character: ln.character, text: stripCue(ln.text) } })
+                        }
+                      />
+                    )}
+                    <div className="shrink-0 mt-0.5 flex items-center gap-1 opacity-0 transition-opacity group-hover/line:opacity-100">
+                      <div className="flex flex-col">
+                        <button
+                          onClick={() => moveLine(i, -1)}
+                          disabled={i === 0}
+                          className="h-3 leading-none text-stone-300 transition-colors hover:text-stone-600 disabled:opacity-30"
+                          title="Move line up"
+                        >
+                          ▴
+                        </button>
+                        <button
+                          onClick={() => moveLine(i, 1)}
+                          disabled={i === lines.length - 1}
+                          className="h-3 leading-none text-stone-300 transition-colors hover:text-stone-600 disabled:opacity-30"
+                          title="Move line down"
+                        >
+                          ▾
+                        </button>
+                      </div>
+                      <button
+                        onClick={() => insertLineAfter(i)}
+                        className="text-stone-300 transition-colors hover:text-amber-700"
+                        title="Add line below"
+                      >
+                        +
+                      </button>
+                      <button
+                        onClick={() => deleteLine(i)}
+                        className="text-stone-300 transition-colors hover:text-red-500"
+                        title="Remove line"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    </div>
+                    {audio && sfxTags.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {sfxTags.map((tag, ti) => {
+                          const sig = audio.soundSig(tag);
+                          return (
+                            <span
+                              key={ti}
+                              className={
+                                "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs " +
+                                (audio.isReady(sig) ? "border-sky-300 bg-sky-100 text-sky-800" : "border-sky-200 text-sky-700")
+                              }
+                            >
+                              <WSClipButton
+                                sig={sig}
+                                small
+                                onClick={() => (audio.isReady(sig) ? audio.play(sig) : audio.generate("sound", { prompt: tag }))}
+                              />
+                              <span className="max-w-[12rem] truncate">{tag}</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <button
+            onClick={() => set({ lines: [...lines, { id: wsUid(), character: "", delivery: "", text: "" }] })}
+            className="ml-1.5 mt-3 rounded-md px-1.5 py-1 text-xs font-medium text-stone-400 transition-colors hover:bg-stone-100 hover:text-amber-700"
+          >
+            + line
+          </button>
+        </div>
+      );
+    }
+    case "sound": {
+      const soundItems = (block.text || "").split("\n").map((s) => s.trim()).filter(Boolean);
+      return noteCard(
+        WS_BLOCK_STYLES.sound,
+        <>
+          <WSText value={block.text} onChange={(v) => set({ text: v })} placeholder={"One sound per line —\ndistant jazz trio\nglasses clinking"} className="text-sm leading-relaxed text-sky-900" />
+          {audio && soundItems.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {soundItems.map((item, i) => {
+                const sig = audio.soundSig(item);
+                return (
+                  <span
+                    key={i}
+                    className={
+                      "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs " +
+                      (audio.isReady(sig) ? "border-sky-300 bg-sky-100 text-sky-800" : "border-sky-200 text-sky-700")
+                    }
+                  >
+                    <WSClipButton
+                      sig={sig}
+                      small
+                      onClick={() => (audio.isReady(sig) ? audio.play(sig) : audio.generate("sound", { prompt: item }))}
+                    />
+                    <span className="max-w-[12rem] truncate">{item}</span>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </>
+      );
+    }
+    case "director":
+      return noteCard(
+        WS_BLOCK_STYLES.director,
+        <WSText value={block.text} onChange={(v) => set({ text: v })} placeholder="Performance & emotional direction…" className="text-sm leading-relaxed text-emerald-900" />
+      );
+    case "producer":
+      return noteCard(
+        WS_BLOCK_STYLES.producer,
+        <WSText value={block.text} onChange={(v) => set({ text: v })} placeholder="Production constraints, runtime targets…" className="text-sm leading-relaxed text-violet-900" />
+      );
+    case "review": {
+      const role = REVIEW_ROLES[block.role] || REVIEW_ROLES.director;
+      return (
+        <WSBlockShell commands={commands} onInsertAfter={onInsertAfter} onMoveUp={onMoveUp} onMoveDown={onMoveDown} onDelete={onDelete}>
+          <div className="rounded-xl border border-stone-200 bg-white p-4 shadow-sm">
+            <div className={"mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-widest " + role.accent}>
+              <span>{role.glyph}</span>
+              {role.label}
+              {generatedBadge}
+              <select
+                value={block.role}
+                onChange={(e) => set({ role: e.target.value })}
+                className="ml-auto rounded border border-stone-200 bg-stone-50 px-1.5 py-0.5 text-[11px] font-normal normal-case tracking-normal text-stone-500"
+              >
+                {Object.entries(REVIEW_ROLES).map(([k, v]) => (
+                  <option key={k} value={k}>{v.label}</option>
+                ))}
+              </select>
+            </div>
+            <WSText value={block.text} onChange={(v) => set({ text: v })} placeholder="Review notes…" className="text-sm leading-relaxed text-stone-700" />
+          </div>
+        </WSBlockShell>
+      );
+    }
+    case "generated":
+      return shell(
+        null,
+        "✦",
+        <div className="flex items-center gap-3 py-1 text-xs font-semibold uppercase tracking-widest text-amber-700">
+          <span className="h-px flex-1 bg-amber-200" />
+          <span>✦ {block.label || "Generated"}</span>
+          <span className="h-px flex-1 bg-amber-200" />
+        </div>
+      );
+    case "separator":
+      return shell(
+        null,
+        "—",
+        <div className="py-2">
+          <div className="h-px bg-stone-200" />
+        </div>
+      );
+    default:
+      return null;
+  }
+}
+
+// In-scene composer: typing "/" opens the command palette, Notion-style.
+function WSComposer({ onInsert, commands = WS_CHILD_COMMANDS, placeholder = "Type / to add script, sound design or notes…" }) {
+  const [text, setText] = useState("");
+  const ref = useRef(null);
+  const slashOpen = text.startsWith("/");
+  useEffect(() => {
+    if (!slashOpen) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setText("");
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [slashOpen]);
+  return (
+    <div ref={ref} className="relative">
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder={placeholder}
+        className="w-full bg-transparent py-1.5 text-sm text-stone-700 outline-none placeholder:text-stone-400"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !slashOpen && text.trim()) {
+            // Plain text → a script line so the writer can just type.
+            e.preventDefault();
+            onInsert(newWorkspaceBlock("script", { lines: [{ id: wsUid(), character: "", delivery: "", text: text.trim() }] }));
+            setText("");
+          }
+        }}
+      />
+      {slashOpen && (
+        <WSInsertMenu
+          commands={commands}
+          filter={text.slice(1)}
+          onClose={() => setText("")}
+          onPick={(t) => {
+            onInsert(newWorkspaceBlock(t));
+            setText("");
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+// A scene: the top-level container holding script, sound design and notes.
+function SceneContainer({ scene, index, cast, locations, onChange, onDelete, onMoveUp, onMoveDown, onAddSceneAfter }) {
+  const setChildren = (updater) =>
+    onChange({ ...scene, children: typeof updater === "function" ? updater(scene.children || []) : updater });
+  const updateChild = (id, next) => setChildren((cs) => cs.map((c) => (c.id === id ? next : c)));
+  const deleteChild = (id) => setChildren((cs) => cs.filter((c) => c.id !== id));
+  const moveChild = (id, dir) =>
+    setChildren((cs) => {
+      const i = cs.findIndex((c) => c.id === id);
+      const j = i + dir;
+      if (i < 0 || j < 0 || j >= cs.length) return cs;
+      const copy = cs.slice();
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+      return copy;
+    });
+  const insertChildAfter = (id, block) =>
+    setChildren((cs) => {
+      const i = cs.findIndex((c) => c.id === id);
+      const copy = cs.slice();
+      copy.splice(i + 1, 0, block);
+      return copy;
+    });
+  const generatedBadge = scene.generated ? (
+    <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-stone-500">
+      ✦ generated
+    </span>
+  ) : null;
+
+  return (
+    <div className="group/scene relative mb-8 border-b border-stone-200 pb-8">
+      {/* Scene-level gutter: add scene · reorder · delete */}
+      <div className="absolute -left-16 top-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/scene:opacity-100">
+        <button
+          onClick={onAddSceneAfter}
+          className="flex h-6 w-6 items-center justify-center rounded-md text-stone-300 transition-colors hover:bg-stone-100 hover:text-stone-600"
+          title="Add scene below"
+        >
+          +
+        </button>
+        <div className="flex flex-col">
+          <button onClick={onMoveUp} className="h-3 leading-none text-stone-300 hover:text-stone-600" title="Move scene up">▴</button>
+          <button onClick={onMoveDown} className="h-3 leading-none text-stone-300 hover:text-stone-600" title="Move scene down">▾</button>
+        </div>
+        <button onClick={onDelete} className="text-stone-300 hover:text-red-500" title="Delete scene">×</button>
+      </div>
+
+      <div>
+        <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">
+          <span>❖</span> Scene {index + 1} {generatedBadge}
+          <div className="ml-auto normal-case tracking-normal">
+            <SceneLocationSelect value={scene.location} locations={locations} onChange={(v) => onChange({ ...scene, location: v })} />
+          </div>
+        </div>
+        <div className="pt-1">
+          <WSText value={scene.name} onChange={(v) => onChange({ ...scene, name: v })} placeholder="Scene title…" className="font-serif text-2xl text-stone-900" />
+          <WSText value={scene.intent} onChange={(v) => onChange({ ...scene, intent: v })} placeholder="What happens here" className="mt-1 text-sm text-stone-500" />
+
+          <div className="mt-3 space-y-1">
+            {(scene.children || []).map((c) => (
+              <WorkspaceBlock
+                key={c.id}
+                block={c}
+                cast={cast}
+                locations={locations}
+                onChange={(next) => updateChild(c.id, next)}
+                onInsertAfter={(t) => insertChildAfter(c.id, newWorkspaceBlock(t))}
+                onMoveUp={() => moveChild(c.id, -1)}
+                onMoveDown={() => moveChild(c.id, 1)}
+                onDelete={() => deleteChild(c.id)}
+              />
+            ))}
+            <WSComposer onInsert={(block) => setChildren((cs) => [...cs, block])} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Top-right Actions popover with AI workflows.
+function WSActionsMenu({ busy, onAction, archived }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+  const run = (key) => {
+    setOpen(false);
+    onAction(key);
+  };
+  const Item = ({ k, label, glyph, disabled = false, accent = false }) => (
+    <button
+      onClick={() => run(k)}
+      disabled={!!busy || disabled}
+      className={
+        "flex w-full items-center gap-3 px-3 py-2 text-left text-sm hover:bg-stone-100 disabled:opacity-40 " +
+        (accent ? "font-semibold text-amber-700" : "text-stone-700")
+      }
+    >
+      <span className={"w-4 " + (accent ? "text-amber-600" : "text-stone-400")}>{glyph}</span>
+      {label}
+    </button>
+  );
+  return (
+    <div ref={ref} className="relative">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        disabled={!!busy}
+        className={
+          "flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold shadow-sm transition-colors " +
+          (busy ? "bg-stone-200 text-stone-400" : "bg-stone-900 text-amber-50 hover:bg-amber-700")
+        }
+      >
+        {busy ? "Working…" : "Actions"} <span className="text-xs">▾</span>
+      </button>
+      {open && (
+        <div className="absolute right-0 z-30 mt-1 w-60 overflow-hidden rounded-xl border border-stone-200 bg-white py-1 shadow-lg">
+          <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">Generate</div>
+          <Item k="scene" label="Generate Scene" glyph="❖" />
+          <Item k="dialogue" label="Generate Dialogue" glyph="❝" />
+          <Item k="sound" label="Generate Sound Design" glyph="♪" />
+          <div className="mt-1 border-t border-stone-100 px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">Reviews</div>
+          <Item k="review:writer" label="AI Writer Review" glyph="✍" />
+          <Item k="review:director" label="Director Review" glyph="✎" />
+          <Item k="review:producer" label="Producer Review" glyph="▰" />
+          <Item k="review:sound" label="Sound Designer Review" glyph="♪" />
+          <div className="mt-1 border-t border-stone-100 px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">Episode</div>
+          {archived ? (
+            <Item k="unarchive" label="Unarchive episode" glyph="⌃" />
+          ) : (
+            <Item k="archive" label="Archive episode" glyph="⌄" />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EpisodeWorkspace({ workspace, setWorkspace, world, cast, locations, apiKey, audio, episode, gen, error, onGenerateAudio, onOpenMix, onSave, onArchive, archived, libStatus }) {
+  const ws = workspace;
+  const [busy, setBusy] = useState(null);
+  const [err, setErr] = useState("");
+
+  // Transport: play the rendered episode top-to-bottom and surface which line is
+  // sounding so the document can highlight it. lineRefs maps timeline positions
+  // back to the editor's line ids.
+  const player = useBufferPlayer(episode?.buffer || null);
+  const activeRef = useRef(null);
+  const activeLineId = React.useMemo(() => {
+    if (!episode) return null;
+    const lt = episode.lineTimings.find((l) => player.time >= l.start && player.time < l.end + 0.15);
+    return lt ? episode.lineRefs?.[`${lt.sceneIndex}-${lt.lineIndex}`]?.lineId || null : null;
+  }, [episode, player.time]);
+  useEffect(() => {
+    if (activeRef.current) activeRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [activeLineId]);
+
+  // Everything the inline ♪/▶ controls and active-line highlight need.
+  const audioCtx = React.useMemo(
+    () => (audio ? { ...audio, activeLineId, activeRef } : null),
+    [audio, activeLineId]
+  );
+
+  // Has the document changed since the rendered episode? (stale → offer re-gen)
+  const docSig = React.useMemo(() => workspaceAudioSig(ws, cast, locations), [ws, cast, locations]);
+  const stale = episode && episode.docSig && episode.docSig !== docSig;
+
+  const setBlocks = (updater) =>
+    setWorkspace((prev) => ({ ...prev, blocks: typeof updater === "function" ? updater(prev.blocks) : updater }));
+
+  const updateBlock = (id, next) => setBlocks((bs) => bs.map((b) => (b.id === id ? next : b)));
+  const deleteBlock = (id) => setBlocks((bs) => bs.filter((b) => b.id !== id));
+  const moveBlock = (id, dir) =>
+    setBlocks((bs) => {
+      const i = bs.findIndex((b) => b.id === id);
+      const j = i + dir;
+      if (i < 0 || j < 0 || j >= bs.length) return bs;
+      const copy = bs.slice();
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+      return copy;
+    });
+  const insertAfter = (id, block) =>
+    setBlocks((bs) => {
+      const i = bs.findIndex((b) => b.id === id);
+      const copy = bs.slice();
+      copy.splice(i + 1, 0, block);
+      return copy;
+    });
+  const appendBlocks = (blocks) => setBlocks((bs) => [...bs, ...blocks]);
+  const addScene = (extra) => appendBlocks([newWorkspaceBlock("scene", extra)]);
+
+  // Append a child block into the last scene, creating a scene if there is none.
+  const addChildToLastScene = (child) =>
+    setBlocks((bs) => {
+      const scenes = bs.filter((b) => b.type === "scene");
+      if (!scenes.length) return [...bs, newWorkspaceBlock("scene", { children: [child] })];
+      const lastId = scenes[scenes.length - 1].id;
+      return bs.map((b) => (b.id === lastId ? { ...b, children: [...(b.children || []), child] } : b));
+    });
+
+  async function runAction(key) {
+    setErr("");
+    if (key === "archive" || key === "unarchive") {
+      onArchive?.(key === "archive");
+      return;
+    }
+    if (!apiKey?.trim()) {
+      setErr("Add an Anthropic API key in Settings to use AI actions.");
+      return;
+    }
+    setBusy(key);
+    try {
+      const ctx = workspaceContext(world, cast, locations);
+      const doc = serializeWorkspace(ws, locations);
+      const user = `${ctx}\n\n=== CURRENT EPISODE DOCUMENT ===\n${doc}`;
+      // Fold the AI's delivery note inline as a [bracketed] cue so it renders
+      // green in the editor, matching how the writer types instructions.
+      const aiLine = (l) => {
+        const d = (l.delivery || "").trim();
+        const t = (l.text || "").trim();
+        return { id: wsUid(), character: l.character || "", delivery: "", text: d ? `[${d}] ${t}` : t };
+      };
+      if (key === "scene") {
+        // A whole new scene with its dialogue as a script child.
+        const out = await callClaudeJSON({
+          system: WS_SCENE_SYSTEM,
+          user,
+          validate: (j) => (Array.isArray(j?.lines) && j.lines.length ? null : "missing lines"),
+          apiKey,
+        });
+        addScene({
+          name: out.scene || "New Scene",
+          location: out.location || "",
+          generated: true,
+          children: [newWorkspaceBlock("script", { generated: true, lines: out.lines.map(aiLine) })],
+        });
+      } else if (key === "dialogue") {
+        const out = await callClaudeJSON({
+          system: WS_DIALOGUE_SYSTEM,
+          user,
+          validate: (j) => (Array.isArray(j?.lines) && j.lines.length ? null : "missing lines"),
+          apiKey,
+        });
+        const newLines = out.lines.map(aiLine);
+        // Append onto the last script child of the last scene, else add one.
+        setBlocks((bs) => {
+          const scenes = bs.filter((b) => b.type === "scene");
+          if (!scenes.length)
+            return [...bs, newWorkspaceBlock("scene", { children: [newWorkspaceBlock("script", { generated: true, lines: newLines })] })];
+          const lastId = scenes[scenes.length - 1].id;
+          return bs.map((b) => {
+            if (b.id !== lastId) return b;
+            const children = b.children || [];
+            const lastScriptIdx = [...children].map((c) => c.type).lastIndexOf("script");
+            if (lastScriptIdx === -1)
+              return { ...b, children: [...children, newWorkspaceBlock("script", { generated: true, lines: newLines })] };
+            return {
+              ...b,
+              children: children.map((c, i) => (i === lastScriptIdx ? { ...c, lines: [...c.lines, ...newLines] } : c)),
+            };
+          });
+        });
+      } else if (key === "sound") {
+        const out = await callClaudeJSON({
+          system: WS_SOUND_SYSTEM,
+          user,
+          validate: (j) => (Array.isArray(j?.items) && j.items.length ? null : "missing items"),
+          apiKey,
+        });
+        addChildToLastScene(newWorkspaceBlock("sound", { generated: true, text: out.items.join("\n") }));
+      } else if (key.startsWith("review:")) {
+        const role = key.split(":")[1];
+        const out = await callClaudeJSON({
+          system: workspaceReviewSystem(role),
+          user,
+          validate: (j) => (typeof j?.review === "string" && j.review.trim() ? null : "missing review"),
+          apiKey,
+        });
+        addChildToLastScene(newWorkspaceBlock("review", { role, generated: true, text: out.review.trim() }));
+      }
+    } catch (e) {
+      setErr(e.message || "Action failed.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const hasScript = ws.blocks.some(
+    (b) => b.type === "scene" && (b.children || []).some((c) => c.type === "script" && (c.lines || []).some((l) => l.text?.trim()))
+  );
+  const canGenerate = !!ws.title.trim() && hasScript;
+
+  return (
+    <ScrollPane>
+      <div className="mx-auto max-w-3xl pl-16">
+        {/* Header: required metadata + actions */}
+        <div className="mb-6 flex items-start justify-between gap-4">
+          <div className="flex-1">
+            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-widest text-stone-400">
+              Episode Title <span className="text-amber-600">*</span>
+            </label>
+            <input
+              value={ws.title}
+              onChange={(e) => setWorkspace((p) => ({ ...p, title: e.target.value }))}
+              placeholder="The Last Train Home"
+              className="w-full bg-transparent font-serif text-4xl tracking-tight text-stone-900 outline-none placeholder:text-stone-400"
+            />
+          </div>
+          <div className="pt-5">
+            <WSActionsMenu busy={busy} onAction={runAction} archived={archived} />
+          </div>
+        </div>
+
+        <div className="mb-8">
+          <label className="mb-1 block text-[11px] font-semibold uppercase tracking-widest text-stone-400">
+            Synopsis <span className="text-amber-600">*</span>
+          </label>
+          <WSText
+            value={ws.synopsis}
+            onChange={(v) => setWorkspace((p) => ({ ...p, synopsis: v }))}
+            placeholder="A washed-up detective receives a mysterious suitcase at an abandoned railway station…"
+            className="text-base italic leading-relaxed text-stone-600"
+          />
+        </div>
+
+        {busy && (
+          <div className="mb-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+            {busy.startsWith("review:") ? "Gathering notes…" : "Generating…"}
+          </div>
+        )}
+        {err && (
+          <div className="mb-4 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm text-red-700">{err}</div>
+        )}
+
+        <WorkspaceAudioContext.Provider value={audioCtx}>
+        <div className="border-t border-stone-100 pt-4 pb-28">
+          {ws.blocks.length === 0 && (
+            <div className="mb-2 rounded-xl border border-dashed border-stone-200 p-8 text-center text-sm text-stone-400">
+              Add a scene to begin. Inside a scene, type <span className="font-mono text-stone-500">/</span> to add Script,
+              Sound Design or notes. Or open <span className="font-medium text-stone-600">Actions</span> to have AI draft a scene.
+            </div>
+          )}
+          {ws.blocks.map((b, i) => (
+            <SceneContainer
+              key={b.id}
+              scene={b}
+              index={i}
+              cast={cast}
+              locations={locations}
+              onChange={(next) => updateBlock(b.id, next)}
+              onMoveUp={() => moveBlock(b.id, -1)}
+              onMoveDown={() => moveBlock(b.id, 1)}
+              onDelete={() => deleteBlock(b.id)}
+              onAddSceneAfter={() => insertAfter(b.id, newWorkspaceBlock("scene"))}
+            />
+          ))}
+          <button
+            onClick={() => addScene()}
+            className="mt-2 flex items-center gap-2 rounded-lg border border-dashed border-stone-300 px-4 py-2.5 text-sm font-medium text-stone-500 transition-colors hover:border-amber-400 hover:text-amber-700"
+          >
+            <span className="text-base">❖</span> Add scene
+          </button>
+        </div>
+        </WorkspaceAudioContext.Provider>
+
+        {/* Transport / production bar — floats at the bottom of the viewport */}
+        <div className="sticky bottom-0 z-30 bg-gradient-to-t from-white via-white to-transparent pt-6 pb-4">
+          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-stone-200 bg-white px-4 py-3 shadow-lg">
+            <button
+              onClick={player.toggle}
+              disabled={!episode}
+              className={
+                "flex h-11 w-11 items-center justify-center rounded-full text-lg shadow transition-colors " +
+                (episode ? "bg-stone-900 text-amber-50 hover:bg-amber-700" : "bg-stone-200 text-stone-400")
+              }
+              title={episode ? "Play episode" : "Generate audio first"}
+            >
+              {player.playing ? "❚❚" : "▶"}
+            </button>
+            <div className="min-w-[150px] flex-1">
+              {episode ? (
+                <>
+                  <input
+                    type="range"
+                    min="0"
+                    max={player.duration || 0}
+                    step="0.05"
+                    value={player.time}
+                    onChange={(e) => player.seek(parseFloat(e.target.value))}
+                    className="w-full accent-amber-600"
+                  />
+                  <div className="font-mono text-xs text-stone-500">
+                    {fmtTime(player.time)} <span className="text-stone-400">/ {fmtTime(player.duration)}</span>
+                    {episode.skipped?.length ? <span className="ml-2 text-amber-700">· {episode.skipped.length} skipped</span> : null}
+                  </div>
+                </>
+              ) : (
+                <div className="text-sm text-stone-400">No audio yet — generate the episode to play it here.</div>
+              )}
+            </div>
+            {gen?.busy ? (
+              <div className="flex items-center gap-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" />
+                {gen.note} {gen.total ? `${gen.done}/${gen.total}` : ""}
+              </div>
+            ) : (
+              <>
+                {stale && <span className="rounded-full bg-amber-100 px-2 py-1 text-xs font-medium text-amber-800">script changed</span>}
+                <button
+                  onClick={onGenerateAudio}
+                  disabled={!canGenerate}
+                  className={
+                    "rounded-lg px-4 py-2 text-sm font-semibold shadow-sm transition-colors " +
+                    (canGenerate ? "bg-amber-700 text-amber-50 hover:bg-amber-800" : "bg-stone-200 text-stone-400")
+                  }
+                  title={canGenerate ? "" : "Add a title and at least one line of dialogue"}
+                >
+                  {episode ? (stale ? "↻ Regenerate audio" : "↻ Regenerate") : "♪ Generate audio"}
+                </button>
+                <button
+                  onClick={onOpenMix}
+                  disabled={!episode?.assets}
+                  className={
+                    "rounded-lg border px-4 py-2 text-sm font-semibold transition-colors " +
+                    (episode?.assets ? "border-stone-300 text-stone-700 hover:border-amber-600 hover:text-amber-700" : "border-stone-200 text-stone-300")
+                  }
+                >
+                  ▦ Mix Room
+                </button>
+                {episode?.wavBlob && (
+                  <button
+                    onClick={() => {
+                      const url = URL.createObjectURL(episode.wavBlob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `${(ws.title || "episode").replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "") || "episode"}.wav`;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      setTimeout(() => URL.revokeObjectURL(url), 5000);
+                    }}
+                    className="rounded-lg border border-stone-300 px-4 py-2 text-sm font-medium text-stone-700 transition-colors hover:border-amber-600 hover:text-amber-700"
+                    title="Download the rendered mix as a WAV"
+                  >
+                    ↓ Download
+                  </button>
+                )}
+              </>
+            )}
+            {libStatus && <span className="w-full text-xs text-stone-400">{libStatus}</span>}
+            {error && <span className="w-full text-xs text-red-600">{error}</span>}
+          </div>
+        </div>
+      </div>
+    </ScrollPane>
+  );
+}
+
 export default function TheStudio() {
   // Navigation: primary section → (for collections) selected item → tab view.
   // Initialized from the URL on first render; synced back to URL via useEffect below.
   const navigate = useNavigate();
   const _n0 = parseNavFromPath(useLocation().pathname);
   const [section, setSection] = useState(_n0.section);
-  const [epSel, setEpSel] = useState(_n0.epSel); // "current" | history index
-  const [epView, setEpView] = useState(_n0.epView); // writing | script | playback | mix
+  const [activeEpisodeId, setActiveEpisodeId] = useState(_n0.activeEpisodeId); // open episode record id | null
   const [locSel, setLocSel] = useState(_n0.locSel);
   const [locView, setLocView] = useState(_n0.locView); // overview | soundstage
   const [castSel, setCastSel] = useState(_n0.castSel);
   const [castView, setCastView] = useState(_n0.castView); // dossier | audition
-  const [libSel, setLibSel] = useState(null); // library record id
   const [panelQuery, setPanelQuery] = useState("");
 
-  // Legacy navigation shim — the pipeline code below still navigates by the
-  // old single-tab keys.
+  // Legacy navigation shim — dead-coded pipeline JSX still calls this; only the
+  // section cases matter now (episode/mixroom/studio are no-ops).
   function setTab(key) {
-    if (key === "studio") {
-      setSection("episodes");
-      setEpSel("current");
-      setEpView("writing");
-    } else if (key === "episode") {
-      setSection("episodes");
-      setEpSel("current");
-      setEpView("playback");
-    } else if (key === "mixroom") {
-      setSection("episodes");
-      setEpSel("current");
-      setEpView("mix");
-    } else {
-      setSection(key);
-    }
+    if (["world", "cast", "locations", "settings", "episodes"].includes(key)) setSection(key);
   }
 
   // Keep the URL address bar in sync so refresh restores the current page.
-  const _navPath = pathFromNav(section, epSel, epView, castSel, castView, locSel, locView);
+  const _navPath = pathFromNav(section, activeEpisodeId, castSel, castView, locSel, locView);
   useEffect(() => { navigate(_navPath, { replace: true }); }, [_navPath]); // eslint-disable-line
 
   const [world, setWorld] = useState(DEFAULT_WORLD);
@@ -3480,6 +5682,10 @@ export default function TheStudio() {
   const [history, setHistory] = useState([]);
 
   const [seed, setSeed] = useState("");
+  // Durable SFX bank: every sound prompt ever written, kept even after it's
+  // deleted from the script so it stays reusable from the inline picker.
+  const [savedSfx, setSavedSfx] = useState([]);
+  const [workspace, setWorkspace] = useState(EMPTY_WORKSPACE);
   const [generating, setGenerating] = useState(false);
   const [stages, setStages] = useState(STAGE_DEFS.map((s) => ({ ...s, status: "idle", note: "" })));
   const [script, setScript] = useState(null);
@@ -3508,9 +5714,43 @@ export default function TheStudio() {
   const [specBusy, setSpecBusy] = useState(false);
   const [specNote, setSpecNote] = useState("");
 
-  // Episode library (IndexedDB locally, Supabase when hosted)
-  const [library, setLibrary] = useState([]);
+  // Workspace audio: inline TTS/SFX generation + top-to-bottom playback live in
+  // the Workspace now (Send to Production is gone). The Mix Room opens as a
+  // full-screen overlay over the document.
+  const [mixOpen, setMixOpen] = useState(false);
+
+  // Auto re-render: the Mix Room render is local and free, so any edit re-renders
+  // the mix automatically (debounced so a drag settles before rendering). The
+  // manual button stays as a fallback. Retries once an in-flight render or
+  // specialist pass finishes if edits are still pending.
+  useEffect(() => {
+    if (!mixOpen || !mixDirty || remixing || specBusy || !episode?.assets) return;
+    const t = setTimeout(() => rerenderMix(), 300);
+    return () => clearTimeout(t);
+  }, [mixOpen, mixDirty, mixEdits, remixing, specBusy]); // eslint-disable-line
+
+  const [wsGen, setWsGen] = useState(null); // { busy, done, total, note } while generating
+  const [wsError, setWsError] = useState("");
+  const [wsGate, setWsGate] = useState(null); // cost-confirm gate { manifest, lineRefs, chars, newChars, sfxCount }
+  const [playingSig, setPlayingSig] = useState(null); // sig of the inline clip previewing now
+  const [workingSig, setWorkingSig] = useState(null); // sig of the inline clip generating now
+  const decodeCtxRef = useRef(null);
+  const clipCtxRef = useRef(null);
+  const clipSrcRef = useRef(null);
+
+  // Episodes — first-class CRUD records (IndexedDB locally, Supabase when hosted).
+  // Replaces both the singleton "current" workspace and the old Library.
+  const [episodes, setEpisodes] = useState([]); // [{ id, title, logline, savedAt, duration, archived }]
+  const [showArchived, setShowArchived] = useState(false);
   const [libStatus, setLibStatus] = useState("");
+  const [importOpen, setImportOpen] = useState(false); // raw-text → AI import modal
+  const [importText, setImportText] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
+  const [importErr, setImportErr] = useState("");
+  const generatedSigsRef = useRef(new Set()); // every clip sig generated for the open episode
+  const docReadyRef = useRef(false); // gates autosave until an episode has finished loading
+  const loadedEpisodeRef = useRef(null); // id of the episode currently loaded into the editor
+  const activeArchivedRef = useRef(false); // archived flag of the open episode (preserved across autosaves)
 
   // Studio state — world/cast/locations/seed/settings/history. Hosted mode
   // syncs one shared Supabase row so the whole team works on the same show;
@@ -3532,6 +5772,7 @@ export default function TheStudio() {
           if (s.cast) setCast(s.cast);
           if (s.locations) setLocations(s.locations);
           if (s.history) setHistory(s.history);
+          if (Array.isArray(s.savedSfx)) setSavedSfx(s.savedSfx);
           if (typeof s.seed === "string") setSeed(s.seed);
           if (s.settings) setSettings((prev) => ({ ...prev, ...s.settings }));
 
@@ -3556,6 +5797,29 @@ export default function TheStudio() {
             setCacheTick((n) => n + 1);
           }
         }
+
+        // Load the episodes list, then one-time migrate the legacy singleton
+        // draft (studio_state.workspace) into a real episode record.
+        await refreshEpisodes();
+        const w = s?.workspace ? migrateWorkspace(s.workspace) : null;
+        if (w && ((w.title || "").trim() || (w.synopsis || "").trim() || (w.blocks || []).length)) {
+          const id = mintEpisodeId();
+          const rec = {
+            id, title: w.title || "", logline: w.synopsis || "", blocks: w.blocks || [],
+            manifest: null, mixEdits: { clips: {} }, assetIndex: null, lineRefs: null,
+            generatedSigs: [], duration: null, skipped: [], savedAt: Date.now(), updatedAt: Date.now(),
+            migratedFrom: "workspace",
+          };
+          try {
+            await storePut(rec);
+            await refreshEpisodes();
+            // Clear the legacy workspace from studio_state so we never migrate twice.
+            const saved = remoteEnabled ? (s.settings || {}) : { elModel: s.settings?.elModel };
+            await stateSave({ world: s.world, cast: s.cast, locations: s.locations, history: s.history || [], seed: s.seed || "", settings: saved });
+            if (!_n0.activeEpisodeId) setActiveEpisodeId(id);
+          } catch (e) { /* migration is best-effort */ }
+        }
+
         setSyncStatus("synced");
       } catch (e) {
         setSyncStatus(`sync failed: ${e.message}`);
@@ -3573,7 +5837,7 @@ export default function TheStudio() {
         // Local mode never persists the API keys — the Settings hint promises
         // they're held in memory only. Hosted mode shares them via the team row.
         const saved = remoteEnabled ? settings : { elModel: settings.elModel };
-        await stateSave({ world, cast, locations, history, seed, settings: saved });
+        await stateSave({ world, cast, locations, history, seed, savedSfx, settings: saved });
         setSyncStatus("synced");
         setStateSaveTick((n) => n + 1);
       } catch (e) {
@@ -3581,32 +5845,10 @@ export default function TheStudio() {
       }
     }, 1200);
     return () => clearTimeout(t);
-  }, [world, cast, locations, history, settings, seed]);
+  }, [world, cast, locations, history, settings, seed, savedSfx]);
 
-  // Mix Room autosave — once an episode is in the library, every clip edit
-  // (drag nudge, volume/pan, spatial pad, mute) and specialist pacing change
-  // is written back to its record. persistedMixRef holds what the store last
-  // saw, so loading or hand-saving an episode doesn't trigger a re-upload.
-  const persistedMixRef = useRef(null);
-  useEffect(() => {
-    if (!episode?.savedId || !episode.assetIndex || generating) return;
-    const sig = JSON.stringify({ edits: mixEdits, mixed });
-    if (sig === persistedMixRef.current) return;
-    const t = setTimeout(async () => {
-      try {
-        const rec = buildEpisodeRecord();
-        await storePut(rec);
-        persistedMixRef.current = sig;
-        setMixSaveTick((n) => n + 1);
-        setLibStatus(`Autosaved "${rec.title}"`);
-        refreshLibrary();
-      } catch (e) {
-        setLibStatus(`Autosave failed: ${e.message}`);
-      }
-    }, 2500);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mixEdits, mixed, episode, generating]);
+  // Mix edits are persisted by the active-episode autosave effect (defined with
+  // the episode CRUD functions below), which depends on `mixEdits`.
 
   const cancelRef = useRef(false);
   // Raw bytes + decoded audio from every foley run, keyed by a content hash of
@@ -3694,6 +5936,307 @@ export default function TheStudio() {
       status: "confirm",
       note: `${newChars.toLocaleString()} new dialogue characters queued (${(chars - newChars).toLocaleString()} cached) — confirm to roll`,
     });
+  }
+
+  /* ----------- Workspace audio: simple inline TTS + SFX generation ----------- */
+
+  // Generate (or reuse from cache / clip store) a single clip and decode it into
+  // the shared content-hash cache. `spec` is { kind, sig, line?|prompt?, duration? }.
+  async function ensureClip(spec) {
+    const cache = assetCacheRef.current;
+    if (cache.has(spec.sig)) return cache.get(spec.sig).buffer;
+    if (!decodeCtxRef.current) decodeCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    let bytes = await audioClipLoad(spec.sig).catch(() => null);
+    if (!bytes) {
+      const key = settings.elKey.trim();
+      bytes = await withRetry(async () => {
+        if (spec.kind === "dialogue") {
+          const ch = resolveCharacter(cast, spec.line.character);
+          if (!ch || !ch.voiceId) throw new Error(`No voice mapped for "${spec.line.character}"`);
+          const vs = { ...ch.settings, ...(spec.line.voice_settings || {}) };
+          return await ttsBytes(key, ch.voiceId, spec.line.text, vs, settings.elModel);
+        }
+        return await soundBytes(key, spec.prompt, spec.duration ?? 3);
+      });
+      const meta =
+        spec.kind === "dialogue"
+          ? { type: "tts", text: spec.line.text, voiceId: resolveCharacter(cast, spec.line.character)?.voiceId, model: settings.elModel }
+          : { type: "sfx", prompt: spec.prompt, durationSeconds: spec.duration ?? 3 };
+      // Persist the clip to the shared content-addressed store BEFORE returning so
+      // the episode can rehydrate it on reload. Surface failures rather than
+      // swallowing them — a silent miss is why audio "disappears" after a reload.
+      try {
+        await audioClipStore(spec.sig, bytes, meta);
+      } catch (e) {
+        setWsError(`Audio clip failed to store (${e.message}) — it may not survive a reload.`);
+      }
+    }
+    const buffer = await decodeCtxRef.current.decodeAudioData(bytes.slice(0));
+    cache.set(spec.sig, { bytes, buffer });
+    generatedSigsRef.current.add(spec.sig); // remembered on the episode record for rehydration
+    return buffer;
+  }
+
+  // A scene's ambience bed from its location's baked soundstage loop — rendered
+  // locally through Resonance (zero ElevenLabs spend). The baked WAV is written to
+  // the shared clip store so the episode rehydrates without re-baking. `p` carries
+  // { sig, stage, stageLocId }.
+  async function ensureStageLoop(p) {
+    const cache = assetCacheRef.current;
+    if (cache.has(p.sig)) return cache.get(p.sig).buffer;
+    if (!decodeCtxRef.current) decodeCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    const decode = decodeCtxRef.current;
+    // A baked loop saved on an earlier run? reuse it.
+    let bytes = await audioClipLoad(p.sig).catch(() => null);
+    if (bytes) {
+      const buffer = await decode.decodeAudioData(bytes.slice(0));
+      cache.set(p.sig, { bytes, buffer });
+      generatedSigsRef.current.add(p.sig);
+      return buffer;
+    }
+    // Pull the location's sound bank into the cache, then bake the loop.
+    if ((p.stage.sounds || []).some((s) => !cache.get(stageSoundSig(s)))) {
+      const rec = await stageAudioGet(p.stageLocId);
+      for (const [sig, b] of Object.entries(rec?.assetBytes || {}))
+        if (!cache.has(sig)) cache.set(sig, { bytes: b, buffer: await decode.decodeAudioData(b.slice(0)) });
+    }
+    const rendered = await bakeSoundstageLoop(p.stage, (sig) => cache.get(sig)?.buffer || null);
+    if (!rendered) throw new Error("soundstage has no generated audio yet");
+    const wav = await audioBufferToWavBlob(rendered).arrayBuffer();
+    cache.set(p.sig, { bytes: wav, buffer: rendered });
+    try { await audioClipStore(p.sig, wav, { type: "ambience", prompt: `soundstage:${p.stageLocId}` }); } catch (e) {}
+    generatedSigsRef.current.add(p.sig);
+    return rendered;
+  }
+
+  // Derive the full asset plan (dialogue + sfx + ambience) from a manifest. The
+  // single source of truth for both generation and rehydration, so the sigs always
+  // line up with what's in the shared clip bank. Each entry carries everything
+  // needed to BOTH generate the clip and place it on the timeline.
+  function manifestAssetPlan(manifest) {
+    const plan = [];
+    (manifest.scenes || []).forEach((sc, si) => {
+      const loc = sc.locationId ? locations.find((l) => l.id === sc.locationId) : null;
+      if (loc && locStageReady(loc)) {
+        const stage = loc.soundstage;
+        plan.push({ kind: "ambience", sceneIndex: si, sig: stageBakeSig(stage), stage, stageLocId: loc.id, duration: stage.loopSeconds, label: `Ambience · ${loc.name}` });
+      } else if (sc.ambience?.prompt) {
+        plan.push({ kind: "ambience", sceneIndex: si, sig: soundSig(sc.ambience.prompt, 20), prompt: sc.ambience.prompt, duration: 20, label: `Ambience · scene ${si + 1}` });
+      }
+      (sc.sfx || []).forEach((s, i) =>
+        plan.push({ kind: "sfx", sceneIndex: si, sfxIndex: i, sig: soundSig(s.prompt, s.duration_s ?? 3), prompt: s.prompt, duration: s.duration_s ?? 3, label: s.prompt })
+      );
+      (sc.lines || []).forEach((ln, li) =>
+        plan.push({ kind: "dialogue", sceneIndex: si, lineIndex: li, sig: dialogueSig(cast, ln, settings.elModel), line: ln, label: ln.character })
+      );
+    });
+    return plan;
+  }
+
+  const placeAsset = (assets, p, buffer) => {
+    if (p.kind === "dialogue") assets.dialogue.set(`${p.sceneIndex}-${p.lineIndex}`, buffer);
+    else if (p.kind === "ambience") assets.ambience.set(p.sceneIndex, buffer);
+    else assets.sfx.set(`${p.sceneIndex}-${p.sfxIndex}`, buffer);
+  };
+
+  const planToAssetIndex = (plan) =>
+    plan.map((p) => ({
+      key: p.kind === "dialogue" ? `dlg-${p.sceneIndex}-${p.lineIndex}` : p.kind === "ambience" ? `amb-${p.sceneIndex}` : `sfx-${p.sceneIndex}-${p.sfxIndex}`,
+      sig: p.sig,
+      kind: p.kind,
+      sceneIndex: p.sceneIndex,
+      lineIndex: p.lineIndex ?? null,
+      sfxIndex: p.sfxIndex ?? null,
+      bedIndex: null,
+      label: p.label || "",
+    }));
+
+  // Play a cached clip (inline ♪/▶ preview). Stops any clip already previewing.
+  function playClip(sig) {
+    const c = assetCacheRef.current.get(sig);
+    if (!c) return;
+    if (!clipCtxRef.current) clipCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = clipCtxRef.current;
+    if (ctx.state === "suspended") ctx.resume();
+    try { clipSrcRef.current?.stop(); } catch (e) {}
+    const src = ctx.createBufferSource();
+    src.buffer = c.buffer;
+    src.connect(ctx.destination);
+    src.onended = () => setPlayingSig((s) => (s === sig ? null : s));
+    src.start();
+    clipSrcRef.current = src;
+    setPlayingSig(sig);
+  }
+
+  // Inline single-clip generate-and-preview, triggered from a line / sound item.
+  async function generateClipInteractive(kind, payload) {
+    setWsError("");
+    if (!settings.elKey.trim()) {
+      setWsError("Add an ElevenLabs API key in Settings to generate audio.");
+      return;
+    }
+    const sig = kind === "dialogue" ? dialogueSig(cast, payload.line, settings.elModel) : soundSig(payload.prompt, 3);
+    if (assetCacheRef.current.has(sig)) { playClip(sig); return; }
+    setWorkingSig(sig);
+    try {
+      await ensureClip(kind === "dialogue" ? { kind, sig, line: payload.line } : { kind, sig, prompt: payload.prompt, duration: 3 });
+      setCacheTick((n) => n + 1);
+      playClip(sig);
+      saveActiveEpisode(); // persist the new sig onto the episode record
+    } catch (e) {
+      setWsError(e.message || "Generation failed.");
+    } finally {
+      setWorkingSig(null);
+    }
+  }
+
+  // The audio API handed to the Workspace document (inline controls read it from
+  // context). cacheTick is in the deps so readiness re-evaluates after a clip lands.
+  // Fold any sound prompt currently in the document into the durable bank so it
+  // survives later deletion from the script.
+  useEffect(() => {
+    const inDoc = collectSfxBank(workspace);
+    if (!inDoc.length) return;
+    setSavedSfx((prev) => {
+      const seen = new Set(prev);
+      const added = inDoc.filter((p) => !seen.has(p));
+      return added.length ? [...prev, ...added] : prev;
+    });
+  }, [workspace]);
+
+  // The bank shown in the inline picker: prompts in the current episode first
+  // (ranked by usage), then everything else ever saved.
+  const sfxBank = React.useMemo(() => {
+    const inDoc = collectSfxBank(workspace);
+    const inDocSet = new Set(inDoc);
+    return [...inDoc, ...savedSfx.filter((p) => !inDocSet.has(p))];
+  }, [workspace, savedSfx]);
+  const wsAudio = React.useMemo(
+    () => ({
+      dialogueSig: (ln) => dialogueSig(cast, ln, settings.elModel),
+      soundSig: (prompt) => soundSig(prompt, 3),
+      isReady: (sig) => !!sig && assetCacheRef.current.has(sig),
+      playingSig,
+      workingSig,
+      play: playClip,
+      generate: generateClipInteractive,
+      sfxBank,
+    }),
+    [cast, settings.elModel, playingSig, workingSig, cacheTick, sfxBank] // eslint-disable-line
+  );
+
+  // Open the cost-confirm gate for a whole-document render.
+  function openWorkspaceGate() {
+    setWsError("");
+    const { manifest, lineRefs } = workspaceToManifest(workspace, cast, locations);
+    if (!manifest.scenes.some((s) => s.lines.length)) {
+      setWsError("Write at least one line of dialogue before generating audio.");
+      return;
+    }
+    let chars = 0;
+    let newChars = 0;
+    manifest.scenes.forEach((s) =>
+      (s.lines || []).forEach((ln) => {
+        chars += ln.text.length;
+        if (!assetCacheRef.current.has(dialogueSig(cast, ln, settings.elModel))) newChars += ln.text.length;
+      })
+    );
+    const sfxCount = manifest.scenes.reduce((a, s) => a + (s.sfx || []).length, 0);
+    // Ambience beds: soundstage loops are baked locally (free); a location's
+    // ambience prompt is generated via ElevenLabs sound generation.
+    let stageBeds = 0;
+    let ambBeds = 0;
+    manifest.scenes.forEach((s) => {
+      const loc = s.locationId ? locations.find((l) => l.id === s.locationId) : null;
+      if (loc && locStageReady(loc)) stageBeds += 1;
+      else if (s.ambience?.prompt) ambBeds += 1;
+    });
+    setWsGate({ manifest, lineRefs, chars, newChars, sfxCount, ambBeds, stageBeds });
+  }
+
+  // Generate every clip (dialogue + SFX), build the timeline, render the mix and
+  // store the result as the current episode — the same shape the Mix Room and
+  // playback expect, minus the LLM director/producer/mixer passes.
+  async function runWorkspaceAudio(manifest, lineRefs) {
+    setWsGate(null);
+    setWsError("");
+    if (!settings.elKey.trim()) {
+      setWsError("Add an ElevenLabs API key in Settings to generate audio.");
+      return;
+    }
+    const assets = { dialogue: new Map(), ambience: new Map(), beds: new Map(), sfx: new Map(), intro: null, outro: null };
+    const plan = manifestAssetPlan(manifest);
+    const skipped = [];
+    let done = 0;
+    setWsGen({ busy: true, done: 0, total: plan.length, note: "Generating audio…" });
+    const tasks = plan.map((p) => async () => {
+      try {
+        const buffer = p.kind === "ambience" && p.stage ? await ensureStageLoop(p) : await ensureClip(p);
+        placeAsset(assets, p, buffer);
+      } catch (e) {
+        skipped.push(p.kind === "dialogue" ? `${p.line.character}: "${(p.line.text || "").slice(0, 24)}…"` : p.prompt || `ambience scene ${p.sceneIndex + 1}`);
+      }
+      done++;
+      setWsGen({ busy: true, done, total: plan.length, note: "Generating audio…" });
+    });
+    try {
+      await runPool(tasks, 3);
+      setCacheTick((n) => n + 1);
+      if (assets.dialogue.size === 0 && assets.sfx.size === 0)
+        throw new Error("Nothing generated — check your ElevenLabs key and that characters have voices mapped.");
+      setWsGen({ busy: true, done: plan.length, total: plan.length, note: "Mixing…" });
+      const tl = buildTimeline(manifest, assets, mixEditsRef.current);
+      const rendered = await renderMix(tl);
+      const wavBlob = audioBufferToWavBlob(rendered);
+      const assetIndex = planToAssetIndex(plan);
+      const docSig = workspaceAudioSig(workspace, cast, locations);
+      setEpisode({
+        manifest,
+        mixedManifest: manifest,
+        buffer: rendered,
+        wavBlob,
+        lineTimings: tl.lineTimings,
+        sceneMarkers: tl.sceneMarkers,
+        lineRefs,
+        docSig,
+        skipped,
+        assets,
+        assetIndex,
+      });
+      setMixDirty(false);
+      setWsGen(null);
+
+      // Persist the mix metadata IMMEDIATELY (not via the debounced autosave,
+      // which a navigation could cancel). The rendered WAV is never stored — it's
+      // rebuilt on open from manifest + mixEdits + the clips in the shared bank.
+      if (activeEpisodeId) {
+        const rec = {
+          id: activeEpisodeId,
+          title: workspace.title || "",
+          logline: workspace.synopsis || "",
+          blocks: workspace.blocks || [],
+          manifest,
+          mixEdits: mixEditsRef.current,
+          assetIndex,
+          lineRefs,
+          docSig,
+          generatedSigs: [...generatedSigsRef.current],
+          duration: rendered.duration,
+          skipped,
+          savedAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        try {
+          await storePut(rec);
+          refreshEpisodes();
+        } catch (e) {
+          setWsError(`Audio generated but the episode failed to save: ${e.message}`);
+        }
+      }
+    } catch (e) {
+      setWsError(e.message || "Audio generation failed.");
+      setWsGen(null);
+    }
   }
 
   async function runPipeline(startKey = "writers", overrides = {}) {
@@ -4099,7 +6642,7 @@ export default function TheStudio() {
   async function saveStageSchema(newLocations) {
     try {
       const saved = remoteEnabled ? settings : { elModel: settings.elModel };
-      await stateSave({ world, cast, locations: newLocations, history, seed, settings: saved });
+      await stateSave({ world, cast, locations: newLocations, history, seed, savedSfx, settings: saved });
       setSyncStatus("synced");
       setStateSaveTick((n) => n + 1);
     } catch (e) {
@@ -4409,7 +6952,7 @@ export default function TheStudio() {
         setMixed(mf);
       }
 
-      const merged = { clips: { ...(mixEditsRef.current.clips || {}) } };
+      const merged = { ...mixEditsRef.current, clips: { ...(mixEditsRef.current.clips || {}) } };
       let applied = 0;
       for (const [k, o] of Object.entries(plan.clips || {})) {
         if (!o || typeof o !== "object") continue;
@@ -4449,147 +6992,276 @@ export default function TheStudio() {
     setSpecBusy(false);
   }
 
-  /* ----------------------------- Episode library ---------------------------- */
+  /* ------------------------- Episodes (CRUD records) ------------------------ */
 
-  async function refreshLibrary() {
+  async function refreshEpisodes() {
     try {
       const all = (await storeAll()) || [];
-      setLibrary(
+      setEpisodes(
         all
-          .map((r) => ({ id: r.id, title: r.title, logline: r.logline, savedAt: r.savedAt, duration: r.duration, sizeMB: r.sizeMB }))
-          .sort((a, b) => b.savedAt - a.savedAt)
+          .map((r) => ({ id: r.id, title: r.title, logline: r.logline, savedAt: r.savedAt, duration: r.duration, archived: !!r.archived }))
+          .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
       );
     } catch (e) {
-      setLibStatus(`Library unavailable: ${e.message}`);
+      setLibStatus(`Episodes unavailable: ${e.message}`);
     }
   }
-  useEffect(() => {
-    refreshLibrary();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
-  function buildEpisodeRecord() {
-    const cache = assetCacheRef.current;
-    const assetBytes = {};
-    for (const a of episode.assetIndex || []) {
-      const c = cache.get(a.sig);
-      if (c?.bytes) assetBytes[a.sig] = c.bytes;
-    }
+  // The lightweight record persisted for the open episode — document + last
+  // render metadata + mix edits + the sigs of every clip generated for it.
+  // No audio bytes (those live in the shared audio_clips store) and no show
+  // data (world/cast/locations stay global).
+  function buildActiveRecord(extra = {}) {
     return {
-      id: episode.savedId || `ep-${Date.now().toString(36)}`,
-      savedAt: Date.now(),
-      title: episode.manifest.title,
-      logline: episode.manifest.logline,
-      duration: episode.buffer.duration,
-      sizeMB: +(Object.values(assetBytes).reduce((a, b) => a + b.byteLength, 0) / 1048576).toFixed(1),
-      world,
-      cast,
-      locations,
-      history,
-      script,
-      directed,
-      manifest,
-      mixed,
+      id: activeEpisodeId,
+      title: workspace.title || "",
+      logline: workspace.synopsis || "",
+      blocks: workspace.blocks || [],
+      archived: activeArchivedRef.current,
+      manifest: episode?.manifest || null,
       mixEdits: mixEditsRef.current,
-      assetIndex: episode.assetIndex || [],
-      assetBytes,
-      skipped: episode.skipped || [],
+      assetIndex: episode?.assetIndex || null,
+      lineRefs: episode?.lineRefs || null,
+      docSig: episode?.docSig || null,
+      generatedSigs: [...generatedSigsRef.current],
+      duration: episode?.buffer?.duration || null,
+      skipped: episode?.skipped || [],
+      savedAt: Date.now(),
+      updatedAt: Date.now(),
+      ...extra,
     };
   }
 
-  async function saveEpisodeToLibrary() {
-    if (!episode) return;
-    if (!episode.assetIndex) {
-      setLibStatus("This episode predates the library format — regenerate or reflow it once to save.");
-      return;
-    }
-    setLibStatus("Saving…");
+  async function saveActiveEpisode() {
+    // Only persist when the loaded document IS the active episode and its load has
+    // finished — never write one episode's content under another's id.
+    if (!activeEpisodeId || loadedEpisodeRef.current !== activeEpisodeId || !docReadyRef.current) return;
     try {
-      const rec = buildEpisodeRecord();
+      const rec = buildActiveRecord();
       await storePut(rec);
-      persistedMixRef.current = JSON.stringify({ edits: rec.mixEdits, mixed: rec.mixed });
-      setMixSaveTick((n) => n + 1);
-      setEpisode((ep) => ({ ...ep, savedId: rec.id }));
-      setLibStatus(`Saved "${rec.title}" (${rec.sizeMB} MB of audio stems)`);
-      refreshLibrary();
+      setEpisodes((prev) => {
+        const meta = { id: rec.id, title: rec.title, logline: rec.logline, savedAt: rec.savedAt, duration: rec.duration };
+        const i = prev.findIndex((e) => e.id === rec.id);
+        if (i < 0) return [meta, ...prev];
+        const copy = prev.slice();
+        copy[i] = meta;
+        return copy;
+      });
     } catch (e) {
       setLibStatus(`Save failed: ${e.message}`);
     }
   }
 
-  async function loadEpisodeRecord(id) {
-    setLibStatus("Loading…");
-    try {
-      const rec = await storeGet(id);
-      if (!rec) throw new Error("episode not found");
-      setWorld(rec.world);
-      setCast(rec.cast);
-      setLocations(rec.locations);
-      setHistory(rec.history || []);
-      setScript(rec.script);
-      setDirected(rec.directed);
-      setManifest(rec.manifest);
-      setMixed(rec.mixed);
-      const edits = rec.mixEdits || { clips: {} };
-      mixEditsRef.current = edits;
-      _setMixEdits(edits);
-      persistedMixRef.current = JSON.stringify({ edits, mixed: rec.mixed });
+  // Rehydrate a record into the editor. The mix is NOT stored as audio — it's
+  // rebuilt from the document (manifest + mix edits) and the clips in the shared
+  // bank: derive the asset plan from the current document, pull each clip by sig
+  // (baking soundstage loops locally if needed), then build + render the mix. This
+  // is self-healing — it works even for records that predate stored render
+  // metadata, and reflects edits made since the last generate. Never touches
+  // world/cast/locations.
+  async function loadRecordIntoEditor(rec) {
+    docReadyRef.current = false;
+    const blocks =
+      rec.blocks && rec.blocks.length
+        ? rec.blocks
+        : rec.manifest
+        ? manifestToWorkspaceBlocks(rec.manifest)
+        : [];
+    const ws = { title: rec.title || "", synopsis: rec.logline || "", blocks };
+    setWorkspace(ws);
+    const edits = rec.mixEdits || { clips: {} };
+    mixEditsRef.current = edits;
+    _setMixEdits(edits);
+    setMixDirty(false);
+    generatedSigsRef.current = new Set(rec.generatedSigs || []);
+    activeArchivedRef.current = !!rec.archived;
 
-      // Re-decode stems into the content-hash cache, rebuild the asset maps,
-      // and re-render the mix (the WAV is never stored — it's reproducible).
-      const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
-      const cache = assetCacheRef.current;
-      const assets = { dialogue: new Map(), ambience: new Map(), beds: new Map(), sfx: new Map(), intro: null, outro: null };
-      for (const a of rec.assetIndex || []) {
-        const bytes = rec.assetBytes?.[a.sig];
-        if (!bytes) continue;
-        let entry = cache.get(a.sig);
-        if (!entry) {
-          entry = { bytes, buffer: await decodeCtx.decodeAudioData(bytes.slice(0)) };
-          cache.set(a.sig, entry);
+    const cache = assetCacheRef.current;
+    if (!decodeCtxRef.current) decodeCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    const decode = decodeCtxRef.current;
+    // Seed the cache with any legacy embedded stems (old export/library format).
+    for (const [sig, b] of Object.entries(rec.assetBytes || {})) {
+      if (cache.has(sig)) continue;
+      try { cache.set(sig, { bytes: b, buffer: await decode.decodeAudioData(b.slice(0)) }); } catch (e) {}
+    }
+
+    const { manifest, lineRefs } = workspaceToManifest(ws, cast, locations);
+    const plan = manifestAssetPlan(manifest);
+
+    if (!plan.length) {
+      setEpisode(null);
+      setMixDirty(false);
+      docReadyRef.current = true;
+      return;
+    }
+
+    const assets = { dialogue: new Map(), ambience: new Map(), beds: new Map(), sfx: new Map(), intro: null, outro: null };
+    let missing = 0;
+    for (const p of plan) {
+      let buffer = cache.get(p.sig)?.buffer;
+      if (!buffer) {
+        const bytes = await audioClipLoad(p.sig).catch(() => null);
+        if (bytes) {
+          try { buffer = await decode.decodeAudioData(bytes.slice(0)); cache.set(p.sig, { bytes, buffer }); } catch (e) {}
         }
-        if (a.kind === "dialogue") assets.dialogue.set(`${a.sceneIndex}-${a.lineIndex}`, entry.buffer);
-        else if (a.kind === "ambience") assets.ambience.set(a.sceneIndex, entry.buffer);
-        else if (a.kind === "bed") assets.beds.set(`${a.sceneIndex}-${a.bedIndex}`, entry.buffer);
-        else if (a.kind === "sfx") assets.sfx.set(`${a.sceneIndex}-${a.sfxIndex}`, entry.buffer);
-        else if (a.key === "intro") assets.intro = entry.buffer;
-        else if (a.key === "outro") assets.outro = entry.buffer;
       }
-      decodeCtx.close().catch(() => {});
+      if (!buffer && p.kind === "ambience" && p.stage) {
+        // soundstage loop isn't in the bank yet — bake it locally (free)
+        try { buffer = await ensureStageLoop(p); } catch (e) {}
+      }
+      if (buffer) placeAsset(assets, p, buffer);
+      else missing++;
+    }
+    setCacheTick((n) => n + 1);
 
-      const tl = buildTimeline(rec.mixed, assets, edits);
+    if (assets.dialogue.size === 0 && assets.sfx.size === 0 && assets.ambience.size === 0) {
+      setEpisode(null);
+      setMixDirty(false);
+      docReadyRef.current = true;
+      setLibStatus("No generated audio found in the bank for this episode — generate it to hear the mix.");
+      return;
+    }
+
+    try {
+      const tl = buildTimeline(manifest, assets, edits);
       const rendered = await renderMix(tl);
       setEpisode({
-        savedId: rec.id,
-        manifest: rec.mixed,
-        mixedManifest: rec.mixed,
+        manifest,
+        mixedManifest: manifest,
         buffer: rendered,
         wavBlob: audioBufferToWavBlob(rendered),
         lineTimings: tl.lineTimings,
         sceneMarkers: tl.sceneMarkers,
-        skipped: rec.skipped || [],
+        lineRefs,
+        docSig: workspaceAudioSig(ws, cast, locations),
+        skipped: [],
         assets,
-        assetIndex: rec.assetIndex || [],
+        assetIndex: planToAssetIndex(plan),
       });
-      setMixDirty(false);
-      setStages(STAGE_DEFS.map((s) => ({ ...s, status: "done", note: "restored from library" })));
-      setFatalError("");
-      setFailedStage(null);
-      setAssetPlan([]);
-      setAwaitConfirm(null);
-      setLibStatus("");
-      setTab("episode");
+      setLibStatus(missing ? `${missing} clip(s) not in the bank yet — regenerate to fill them in.` : "");
     } catch (e) {
-      setLibStatus(`Load failed: ${e.message}`);
+      setEpisode(null);
+      setLibStatus(`Mix rebuild failed: ${e.message}`);
+    }
+    setMixDirty(false);
+    docReadyRef.current = true;
+  }
+
+  async function createEpisode(initial) {
+    const id = mintEpisodeId();
+    const title = initial?.title || "";
+    const logline = initial?.synopsis || "";
+    const rec = {
+      id, title, logline, blocks: initial?.blocks || [], manifest: null, mixEdits: { clips: {} },
+      assetIndex: null, lineRefs: null, generatedSigs: [], duration: null, skipped: [], archived: false,
+      savedAt: Date.now(), updatedAt: Date.now(),
+    };
+    try {
+      await storePut(rec);
+    } catch (e) {
+      setLibStatus(`Create failed: ${e.message}`);
+      return;
+    }
+    setEpisodes((prev) => [{ id, title, logline, savedAt: rec.savedAt, duration: null, archived: false }, ...prev]);
+    setSection("episodes");
+    setActiveEpisodeId(id); // the load effect rehydrates the record
+  }
+
+  // Import: paste raw text → Claude structures it into scenes/script/sfx → new episode.
+  async function importEpisodeFromText(text) {
+    if (!text.trim()) return;
+    if (!settings.anthropicKey.trim()) {
+      setImportErr("Add an Anthropic API key in Settings to use AI import.");
+      return;
+    }
+    setImportBusy(true);
+    setImportErr("");
+    try {
+      const ctx = workspaceContext(world, cast, locations);
+      const out = await callClaudeJSON({
+        system: WS_IMPORT_SYSTEM,
+        user: `${ctx}\n\n=== RAW TEXT TO STRUCTURE ===\n${text.trim()}`,
+        validate: (j) => (Array.isArray(j?.scenes) && j.scenes.length ? null : "missing scenes"),
+        apiKey: settings.anthropicKey,
+      });
+      const blocks = (out.scenes || []).map((sc) => {
+        const children = [];
+        const lines = (sc.lines || []).filter((l) => (l.text || "").trim());
+        if (lines.length)
+          children.push(
+            newWorkspaceBlock("script", {
+              generated: true,
+              lines: lines.map((l) => ({
+                id: wsUid(),
+                character: l.character || "",
+                delivery: "",
+                text: (l.delivery || "").trim() ? `[${l.delivery.trim()}] ${l.text.trim()}` : (l.text || "").trim(),
+              })),
+            })
+          );
+        const sounds = (sc.sounds || []).map((s) => (s || "").trim()).filter(Boolean);
+        if (sounds.length) children.push(newWorkspaceBlock("sound", { generated: true, text: sounds.join("\n") }));
+        return newWorkspaceBlock("scene", { name: sc.name || "", location: sc.location || "", generated: true, children });
+      });
+      setImportOpen(false);
+      setImportText("");
+      await createEpisode({ title: out.title || "", synopsis: out.synopsis || "", blocks });
+    } catch (e) {
+      setImportErr(e.message || "Import failed.");
+    } finally {
+      setImportBusy(false);
     }
   }
 
-  async function deleteEpisodeRecord(id) {
+  async function deleteEpisode(id) {
+    if (!window.confirm("Delete this episode? This can't be undone.")) return;
     try {
       await storeDelete(id);
-      refreshLibrary();
     } catch (e) {
       setLibStatus(`Delete failed: ${e.message}`);
+      return;
+    }
+    setEpisodes((prev) => prev.filter((e) => e.id !== id));
+    if (activeEpisodeId === id) {
+      loadedEpisodeRef.current = null;
+      setActiveEpisodeId(null);
+      setEpisode(null);
+      setWorkspace(EMPTY_WORKSPACE);
+    }
+  }
+
+  // Archive / unarchive an episode (id defaults to the open one). Archived episodes
+  // are hidden from the list unless "Show archived" is on. The record is preserved.
+  async function setEpisodeArchived(id, archived) {
+    try {
+      const rec = await storeGet(id);
+      if (!rec) return;
+      await storePut({ ...rec, archived, updatedAt: Date.now() });
+    } catch (e) {
+      setLibStatus(`${archived ? "Archive" : "Unarchive"} failed: ${e.message}`);
+      return;
+    }
+    if (activeEpisodeId === id) activeArchivedRef.current = archived;
+    setEpisodes((prev) => prev.map((e) => (e.id === id ? { ...e, archived } : e)));
+    // Archiving the open episode closes it (it's about to leave the visible list).
+    if (archived && activeEpisodeId === id) {
+      loadedEpisodeRef.current = null;
+      setActiveEpisodeId(null);
+      setEpisode(null);
+      setWorkspace(EMPTY_WORKSPACE);
+    }
+  }
+
+  async function duplicateEpisode(id) {
+    try {
+      const rec = await storeGet(id);
+      if (!rec) return;
+      const copy = { ...rec, id: mintEpisodeId(), title: `${rec.title || "Untitled"} (copy)`, savedAt: Date.now(), updatedAt: Date.now() };
+      await storePut(copy);
+      await refreshEpisodes();
+      setActiveEpisodeId(copy.id);
+    } catch (e) {
+      setLibStatus(`Duplicate failed: ${e.message}`);
     }
   }
 
@@ -4598,12 +7270,15 @@ export default function TheStudio() {
     try {
       const rec = await storeGet(id);
       if (!rec) throw new Error("episode not found");
-      const out = {
-        ...rec,
-        assetBytes: Object.fromEntries(Object.entries(rec.assetBytes || {}).map(([k, v]) => [k, bytesToB64(v)])),
-        __format: "the-studio-episode",
-        __v: 1,
-      };
+      // Bundle the audio bytes (pulled from the shared clip store / cache) so the
+      // export is self-contained.
+      const assetBytes = {};
+      const sigs = new Set([...(rec.generatedSigs || []), ...((rec.assetIndex || []).map((a) => a.sig))]);
+      for (const sig of sigs) {
+        const bytes = assetCacheRef.current.get(sig)?.bytes || (await audioClipLoad(sig).catch(() => null));
+        if (bytes) assetBytes[sig] = bytesToB64(bytes);
+      }
+      const out = { ...rec, assetBytes, __format: "the-studio-episode", __v: 2 };
       const blob = new Blob([JSON.stringify(out)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -4619,6 +7294,35 @@ export default function TheStudio() {
     }
   }
 
+  // Load the active episode whenever the route id changes. Waits for studio state
+  // (cast/locations) so the rebuilt mix's content-hash sigs match the clip bank.
+  useEffect(() => {
+    if (!activeEpisodeId) { docReadyRef.current = false; setEpisode(null); return; }
+    if (stateLoading) return; // cast/locations not ready yet — re-runs when they are
+    if (loadedEpisodeRef.current === activeEpisodeId) return;
+    loadedEpisodeRef.current = activeEpisodeId;
+    docReadyRef.current = false; // block autosave until this episode finishes loading (no A→B bleed)
+    setEpisode(null); // reset the transport immediately so it never plays the previous episode
+    (async () => {
+      try {
+        const rec = await storeGet(activeEpisodeId);
+        if (rec) await loadRecordIntoEditor(rec);
+        else setLibStatus("Episode not found.");
+      } catch (e) {
+        setLibStatus(`Open failed: ${e.message}`);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeEpisodeId, stateLoading]);
+
+  // Debounced autosave of the open episode's document + render metadata.
+  useEffect(() => {
+    if (!activeEpisodeId || !docReadyRef.current) return;
+    const t = setTimeout(() => { saveActiveEpisode(); }, 1200);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspace, mixEdits, episode, activeEpisodeId]);
+
   async function importEpisodeFile(file) {
     setLibStatus("Importing…");
     try {
@@ -4627,10 +7331,10 @@ export default function TheStudio() {
       j.assetBytes = Object.fromEntries(Object.entries(j.assetBytes || {}).map(([k, v]) => [k, b64ToBytes(v)]));
       delete j.__format;
       delete j.__v;
-      j.id = j.id || `ep-${Date.now().toString(36)}`;
+      j.id = j.id || mintEpisodeId();
       await storePut(j);
       setLibStatus(`Imported "${j.title}"`);
-      refreshLibrary();
+      refreshEpisodes();
     } catch (e) {
       setLibStatus(`Import failed: ${e.message}`);
     }
@@ -4845,40 +7549,17 @@ export default function TheStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [section, castView, castSel, cast]);
 
-  /* ------------------------------ New episode ------------------------------ */
-
-  function startNewEpisode() {
-    if (generating) return;
-    if (script && !window.confirm("Start a new episode? The current production state will be cleared.")) return;
-    setScript(null);
-    setDirected(null);
-    setManifest(null);
-    setMixed(null);
-    setEpisode(null);
-    setAssetPlan([]);
-    setAwaitConfirm(null);
-    setFatalError("");
-    setFailedStage(null);
-    setStages(STAGE_DEFS.map((s) => ({ ...s, status: "idle", note: "" })));
-    setMixEdits({ clips: {} });
-    setMixDirty(false);
-    setSeed("");
-    setEpSel("current");
-    setEpView("writing");
-  }
-
   /* --------------------------------- Render --------------------------------- */
 
   const NAV_PRODUCTION = [
     { key: "episodes", label: "Episodes", icon: "♫" },
-    { key: "library", label: "Library", icon: "▤" },
   ];
   const NAV_SHOW = [
     { key: "world", label: "World", icon: "✦" },
     { key: "cast", label: "Cast", icon: "☻" },
     { key: "locations", label: "Locations", icon: "⌂" },
   ];
-  const COLLECTIONS = ["episodes", "locations", "cast", "library"];
+  const COLLECTIONS = ["episodes", "locations", "cast"];
 
   const estChars = "≈ 8,000–9,500";
 
@@ -4948,48 +7629,108 @@ export default function TheStudio() {
       {section === "episodes" &&
         (() => {
           const q = panelQuery.trim().toLowerCase();
-          const currentTitle = script?.title || `Episode ${history.length + 1}`;
-          const showCurrent = !q || currentTitle.toLowerCase().includes(q);
-          const past = history
-            .map((h, i) => ({ h, i }))
-            .filter(({ h }) => !q || (h.title || "").toLowerCase().includes(q))
-            .reverse();
+          const archivedCount = episodes.filter((e) => e.archived).length;
+          const shown = episodes.filter(
+            (e) =>
+              (showArchived ? e.archived : !e.archived) &&
+              (!q || (e.title || "").toLowerCase().includes(q) || (e.logline || "").toLowerCase().includes(q))
+          );
           return (
             <ListPanel
               search={panelQuery}
               onSearch={setPanelQuery}
               searchPlaceholder="Search episodes…"
               action={
-                <button onClick={startNewEpisode} disabled={generating} className={createBtnCls}>
-                  + Create
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => { setImportErr(""); setImportText(""); setImportOpen(true); }}
+                    disabled={generating}
+                    className="rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs font-semibold text-stone-600 transition-colors hover:border-amber-600 hover:text-amber-700"
+                    title="Import raw text and format it into an episode with AI"
+                  >
+                    ⇪ Import
+                  </button>
+                  <button onClick={() => createEpisode()} disabled={generating} className={createBtnCls}>
+                    + Create
+                  </button>
+                </div>
               }
             >
-              <ListGroupLabel>In production</ListGroupLabel>
-              {showCurrent && (
-                <ListItem
-                  active={epSel === "current"}
-                  onClick={() => setEpSel("current")}
-                  title={currentTitle}
-                  subtitle={generating ? "In production…" : script?.logline || "Ready when you are"}
-                  meta={episode ? fmtTime(episode.buffer.duration) : null}
-                />
+              {stateLoading && [0, 1].map((i) => (
+                <div key={i} className="w-full rounded-lg px-3 py-2.5 mb-1 animate-pulse">
+                  <div className="h-3 w-3/4 bg-stone-200 rounded mb-1.5" />
+                  <div className="h-2.5 w-1/2 bg-stone-100 rounded" />
+                </div>
+              ))}
+              {!stateLoading && episodes.length === 0 && <ListEmpty>No episodes yet — create one.</ListEmpty>}
+              {!stateLoading && episodes.length > 0 && shown.length === 0 && (
+                <ListEmpty>{showArchived ? "No archived episodes." : "No episodes match."}</ListEmpty>
               )}
-              {past.length > 0 && <ListGroupLabel>In the can</ListGroupLabel>}
-              {past.map(({ h, i }) => (
+              {shown.map((e) => (
                 <ListItem
-                  key={i}
-                  active={epSel === i}
-                  onClick={() => setEpSel(i)}
-                  title={h.title}
-                  subtitle={h.logline}
-                  meta={`Ep ${i + 1}`}
+                  key={e.id}
+                  active={activeEpisodeId === e.id}
+                  onClick={() => setActiveEpisodeId(e.id)}
+                  title={e.title || "Untitled episode"}
+                  subtitle={e.logline || "Draft"}
+                  meta={e.duration ? fmtTime(e.duration) : null}
                 />
               ))}
-              {!showCurrent && past.length === 0 && <ListEmpty>No episodes match.</ListEmpty>}
+              {!stateLoading && (archivedCount > 0 || showArchived) && (
+                <button
+                  onClick={() => setShowArchived((v) => !v)}
+                  className="mt-2 w-full px-3 py-2 text-left text-xs font-medium text-stone-400 hover:text-amber-700 transition-colors"
+                >
+                  {showArchived ? "‹ Back to active episodes" : `⌄ Archived (${archivedCount})`}
+                </button>
+              )}
             </ListPanel>
           );
         })()}
+
+      {/* Import raw text → AI-structured episode */}
+      {importOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 p-4"
+          onClick={() => !importBusy && setImportOpen(false)}
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-stone-200 bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="font-serif text-2xl text-stone-900">Import from text</div>
+            <p className="mt-1 mb-3 text-sm text-stone-500">
+              Paste a story, rough script, outline or transcript. AI structures it into scenes, dialogue with character
+              assignment, and sound design — as a new episode you can edit.
+            </p>
+            <textarea
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder="Paste your raw text here…"
+              autoFocus
+              className="h-64 w-full resize-none rounded-lg border border-stone-200 bg-stone-50 p-3 text-sm text-stone-800 outline-none focus:ring-1 focus:ring-amber-500"
+            />
+            {importErr && <div className="mt-2 text-sm text-red-600">{importErr}</div>}
+            <div className="mt-4 flex items-center justify-end gap-3">
+              <button
+                onClick={() => setImportOpen(false)}
+                disabled={importBusy}
+                className="rounded-lg border border-stone-300 px-4 py-2 text-sm text-stone-600 transition-colors hover:border-stone-400 disabled:opacity-40"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => importEpisodeFromText(importText)}
+                disabled={importBusy || !importText.trim()}
+                className={
+                  "rounded-lg px-5 py-2 text-sm font-semibold transition-colors " +
+                  (importBusy || !importText.trim() ? "bg-stone-200 text-stone-400" : "bg-amber-700 text-amber-50 hover:bg-amber-800")
+                }
+              >
+                {importBusy ? "Formatting…" : "✦ Format into episode"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {section === "locations" && (
         <ListPanel
           search={panelQuery}
@@ -5085,50 +7826,6 @@ export default function TheStudio() {
           })}
         </ListPanel>
       )}
-      {section === "library" && (
-        <ListPanel
-          search={panelQuery}
-          onSearch={setPanelQuery}
-          searchPlaceholder="Search the vault…"
-          action={
-            <label className={createBtnCls + " cursor-pointer"}>
-              ⇪ Import
-              <input
-                type="file"
-                accept=".json,application/json"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) importEpisodeFile(f);
-                  e.target.value = "";
-                }}
-              />
-            </label>
-          }
-        >
-          {library.length === 0 && (
-            <ListEmpty>
-              Nothing in the vault. Save an episode from playback, or import a{" "}
-              <span className="font-mono text-xs">.studio.json</span> file.
-            </ListEmpty>
-          )}
-          {library.map((rec) => {
-            const q = panelQuery.trim().toLowerCase();
-            if (q && !(rec.title || "").toLowerCase().includes(q)) return null;
-            return (
-              <ListItem
-                key={rec.id}
-                active={libSel === rec.id}
-                onClick={() => setLibSel(rec.id)}
-                title={rec.title}
-                subtitle={rec.logline}
-                meta={fmtTime(rec.duration || 0)}
-              />
-            );
-          })}
-        </ListPanel>
-      )}
-
       {/* Main */}
       <main className="flex-1 min-w-0 overflow-hidden flex flex-col bg-white">
         {/* World is full-bleed: the markdown editor is the only thing in the
@@ -5520,457 +8217,110 @@ export default function TheStudio() {
               );
             })()}
 
-          {/* ------------------------- EPISODES · IN THE CAN --------------------- */}
-          {section === "episodes" && epSel !== "current" && (
-            <ScrollPane>
-            <div>
-              <div className="flex items-start justify-between mb-6">
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-widest text-stone-400 mb-1">
-                    Episode {(typeof epSel === "number" ? epSel : 0) + 1} · in the can
-                  </div>
-                  <h2 className="font-serif text-3xl text-stone-900 tracking-tight">{history[epSel]?.title || "Episode"}</h2>
-                </div>
-                <button
-                  onClick={() => {
-                    if (!window.confirm(`Remove "${history[epSel]?.title || "this episode"}" from the continuity log?`)) return;
-                    setHistory((h) => h.filter((_, i) => i !== epSel));
-                    setEpSel("current");
-                  }}
-                  className="text-stone-300 hover:text-red-500 text-sm transition-colors mt-1"
-                >
-                  remove
-                </button>
-              </div>
-              {history[epSel] ? (
-                <div>
-                  <p className="text-stone-500 italic mb-6 -mt-3">{history[epSel].logline}</p>
-                  <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
-                    <div className="text-xs font-semibold uppercase tracking-widest text-stone-500 mb-3">
-                      Continuity summary
-                    </div>
-                    <p className="text-sm leading-relaxed text-stone-700">{history[epSel].summary}</p>
-                  </div>
-                  <div className="text-xs text-stone-400 mt-4">
-                    Full audio and stems live in the{" "}
-                    <button onClick={() => setSection("library")} className="text-amber-700 underline">
-                      Library
-                    </button>{" "}
-                    if this episode was saved.
-                  </div>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                  Episode not found.
-                </div>
-              )}
-            </div>
-            </ScrollPane>
-          )}
-
-          {/* ------------------------ EPISODES · CURRENT ------------------------- */}
-          {section === "episodes" && epSel === "current" && (
-            <Tabs value={epView} onValueChange={setEpView}>
-              <div className="flex justify-center py-6">
-                <TabsList>
-                  <TabsTrigger value="writing">Writing Room</TabsTrigger>
-                  <TabsTrigger value="script" disabled={!script}>
-                    Script
-                  </TabsTrigger>
-                  <TabsTrigger value="playback" disabled={!episode}>
-                    Episode
-                  </TabsTrigger>
-                  <TabsTrigger value="mix" disabled={!episode?.assets}>
-                    Mix Room
-                  </TabsTrigger>
-                </TabsList>
-              </div>
-
-              <TabsContent value="writing">
-            <div>
-              <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm mb-8">
-                <Field label="Episode seed (optional)" hint="A premise, an image, a complication. Leave blank and the writers' room invents.">
-                  <input
-                    className={inputCls}
-                    placeholder='e.g. "a stranger pays Marla with a key that fits no lock in town"'
-                    value={seed}
-                    onChange={(e) => setSeed(e.target.value)}
-                  />
-                </Field>
-                <div className="flex items-center gap-5">
-                  <button
-                    onClick={() => runPipeline("writers")}
-                    disabled={generating}
-                    className={
-                      "px-8 py-4 rounded-xl text-base font-semibold shadow transition-colors " +
-                      (generating
-                        ? "bg-stone-200 text-stone-400 cursor-not-allowed"
-                        : "bg-amber-700 text-amber-50 hover:bg-amber-800")
-                    }
-                  >
-                    {generating ? "In production…" : `● Generate Episode ${history.length + 1}`}
-                  </button>
-                  <div className="text-xs text-stone-400 leading-relaxed">
-                    ~10 min episode · {estChars} ElevenLabs characters of dialogue
-                    <br />
-                    exact count confirmed before any audio is billed
-                  </div>
-                  {generating && (
-                    <button
-                      onClick={() => {
-                        cancelRef.current = true;
-                        setGenerating(false);
-                        setAwaitConfirm(null);
-                        setStages((prev) => prev.map((s) => (s.status === "active" || s.status === "confirm" ? { ...s, status: "idle", note: "cancelled" } : s)));
-                      }}
-                      className="ml-auto text-sm text-stone-400 hover:text-red-500 transition-colors"
-                    >
-                      cancel
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {fatalError && (
-                <div className="mb-6 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-800 flex items-center gap-4">
-                  <span className="flex-1">
-                    Production halted{failedStage ? ` at ${stageLabel(failedStage)}` : ""}: {fatalError}
-                  </span>
-                  {failedStage && !generating && (
-                    <button
-                      onClick={() => runPipeline(failedStage === "mix" ? "foley" : failedStage)}
-                      className="shrink-0 px-4 py-2 rounded-lg bg-stone-900 text-amber-50 text-sm font-semibold hover:bg-amber-700 transition-colors"
-                    >
-                      ↻ Retry from {stageLabel(failedStage === "mix" ? "foley" : failedStage)}
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Pipeline board */}
-              <div className="space-y-4">
-                {stages.map((s, i) => (
-                  <div
-                    key={s.key}
-                    className={
-                      "rounded-xl border bg-white shadow-sm transition-colors " +
-                      (s.status === "active" || s.status === "confirm"
-                        ? "border-amber-400"
-                        : s.status === "done"
-                        ? "border-stone-200"
-                        : s.status === "error"
-                        ? "border-red-300"
-                        : "border-stone-100")
-                    }
-                  >
-                    <div className="flex items-center gap-4 px-5 py-4">
-                      <div
-                        className={
-                          "w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold shrink-0 " +
-                          (s.status === "done"
-                            ? "bg-stone-900 text-amber-50"
-                            : s.status === "active" || s.status === "confirm"
-                            ? "bg-amber-600 text-white animate-pulse"
-                            : s.status === "error"
-                            ? "bg-red-500 text-white"
-                            : "bg-stone-100 text-stone-400")
-                        }
-                      >
-                        {s.status === "done" ? "✓" : i + 1}
-                      </div>
-                      <div className="flex-1">
-                        <div className={"font-serif text-lg " + (s.status === "idle" ? "text-stone-400" : "text-stone-900")}>
-                          {s.label}
-                        </div>
-                        <div className="text-xs text-stone-400">{s.note || s.sub}</div>
-                      </div>
-                      {s.status === "error" && !generating && (
-                        <button
-                          onClick={() => runPipeline(s.key === "mix" ? "foley" : s.key)}
-                          className="shrink-0 px-3 py-1.5 rounded-lg border border-red-300 text-xs font-semibold text-red-700 hover:bg-red-50 transition-colors"
-                        >
-                          ↻ Retry step
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Stage reveals */}
-                    {s.key === "writers" && script && (
-                      <div className="border-t border-stone-100 px-5 py-4">
-                        <div className="font-serif text-stone-900 mb-1">{script.title}</div>
-                        <div className="text-sm italic text-stone-500 mb-3">{script.logline}</div>
-                        <div className="space-y-1 max-h-48 overflow-y-auto pr-2">
-                          {script.scenes.map((sc, sidx) => (
-                            <div key={sidx} className="text-xs text-stone-500">
-                              <span className="font-semibold text-amber-700">{sc.id}</span> · {sc.location} ·{" "}
-                              {sc.lines.length} lines · budget {sc.word_budget ?? "—"}w
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {s.key === "director" && directed && (
-                      <div className="border-t border-stone-100 px-5 py-4 max-h-56 overflow-y-auto">
-                        {directed.scenes.slice(0, 2).map((sc, sidx) => (
-                          <div key={sidx} className="mb-3">
-                            {sc.lines.slice(0, 3).map((ln, li) => (
-                              <div key={li} className="text-xs mb-2">
-                                <span className="font-bold uppercase text-stone-500">{ln.character}</span>{" "}
-                                <span className="text-stone-700">{renderTaggedText(ln.text)}</span>
-                                <div className="italic text-amber-800 pl-4">
-                                  ✎ {ln.delivery_note} · stab {ln.voice_settings?.stability} / style {ln.voice_settings?.style}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        ))}
-                        <div className="text-xs text-stone-400">…full notes visible in the episode transcript</div>
-                      </div>
-                    )}
-                    {s.key === "producer" && manifest && s.status !== "idle" && (
-                      <div className="border-t border-stone-100 px-5 py-4">
-                        <div className="grid grid-cols-2 gap-2">
-                          {manifest.scenes.map((sc, sidx) => (
-                            <div key={sidx} className="text-xs text-stone-500 rounded-lg bg-stone-50 px-3 py-2">
-                              <span className="font-semibold text-amber-700">{sc.id}</span> · {sc.transition_in?.type}
-                              <div className="text-stone-400 mt-0.5">amb: {(sc.ambience?.prompt || "").slice(0, 48)}…</div>
-                              <div className="text-stone-400">{(sc.sfx || []).length} sfx cues</div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {s.key === "mixer" && mixed && s.status !== "idle" && (
-                      <div className="border-t border-stone-100 px-5 py-4">
-                        <div className="grid grid-cols-2 gap-2">
-                          {mixed.scenes.map((sc, sidx) => (
-                            <div key={sidx} className="text-xs text-stone-500 rounded-lg bg-stone-50 px-3 py-2">
-                              <span className="font-semibold text-amber-700">{sc.id}</span> · {sc.acoustics?.space || "room acoustics"}
-                              <div className="text-stone-400 mt-0.5">
-                                reverb {sc.acoustics?.reverb?.decay_s}s · wet {sc.acoustics?.reverb?.wet}
-                                {sc.acoustics?.echo ? ` · echo ${sc.acoustics.echo.delay_ms}ms` : ""}
-                                {sc.acoustics?.filter ? ` · ${sc.acoustics.filter.type} ${sc.acoustics.filter.frequency}Hz` : ""}
-                              </div>
-                              <div className="text-stone-400">+{(sc.soundbeds || []).length} soundbed layer(s)</div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Cost confirmation gate */}
-                    {s.key === "foley" && awaitConfirm && (
-                      <div className="border-t border-amber-200 bg-amber-50 px-5 py-4 rounded-b-xl">
-                        <div className="text-sm text-amber-900 mb-3">
-                          <span className="font-semibold">{awaitConfirm.chars.toLocaleString()} characters</span> of dialogue
-                          total —{" "}
-                          <span className="font-semibold">{(awaitConfirm.newChars ?? awaitConfirm.chars).toLocaleString()} new</span>
-                          {awaitConfirm.newChars != null && awaitConfirm.newChars < awaitConfirm.chars
-                            ? ` (${(awaitConfirm.chars - awaitConfirm.newChars).toLocaleString()} reused from earlier takes, not re-billed)`
-                            : ""}{" "}
-                          — will be sent to ElevenLabs, plus {awaitConfirm.manifest.scenes.length - (awaitConfirm.stageScenes || 0)} ambience beds,{" "}
-                          {awaitConfirm.manifest.scenes.reduce((a, x) => a + (x.soundbeds || []).length, 0)} soundbed layers,{" "}
-                          {awaitConfirm.manifest.scenes.reduce((a, x) => a + (x.sfx || []).length, 0)} sfx and 2 stings via
-                          sound generation (cached ones also reused).
-                          {(awaitConfirm.stageScenes || 0) > 0 && (
-                            <>
-                              {" "}
-                              {awaitConfirm.stageScenes} scene{awaitConfirm.stageScenes === 1 ? " uses" : "s use"} a location
-                              soundstage — its loop is baked locally from the existing sound bank, free.
-                            </>
-                          )}
-                        </div>
-                        {!settings.elKey.trim() ? (
-                          <div className="text-sm text-red-700">
-                            No ElevenLabs API key — add one in <button onClick={() => setTab("settings")} className="underline font-medium">Settings</button> to continue.
-                          </div>
-                        ) : (
-                          <div className="flex gap-3">
-                            <button
-                              onClick={() => runFoleyAndMix(awaitConfirm.manifest)}
-                              className="px-5 py-2 rounded-lg bg-amber-700 text-amber-50 text-sm font-semibold hover:bg-amber-800 transition-colors"
-                            >
-                              Roll tape — generate audio
-                            </button>
-                            <button
-                              onClick={() => {
-                                setAwaitConfirm(null);
-                                setGenerating(false);
-                                patchStage("foley", { status: "idle", note: "declined" });
-                              }}
-                              className="px-5 py-2 rounded-lg border border-stone-300 text-sm text-stone-600 hover:border-red-400 hover:text-red-600 transition-colors"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Foley asset grid */}
-                    {s.key === "foley" && assetPlan.length > 0 && (
-                      <div className="border-t border-stone-100 px-5 py-4 max-h-56 overflow-y-auto">
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {assetPlan.map((a) => (
-                            <div key={a.key} className="flex items-center gap-2 text-xs">
-                              <span
-                                className={
-                                  "w-2 h-2 rounded-full shrink-0 " +
-                                  (a.status === "done"
-                                    ? "bg-emerald-500"
-                                    : a.status === "working"
-                                    ? "bg-amber-500 animate-pulse"
-                                    : a.status === "failed"
-                                    ? "bg-red-500"
-                                    : "bg-stone-200")
-                                }
-                              />
-                              <span className={a.status === "failed" ? "text-red-500 line-through" : "text-stone-500"}>
-                                {a.label}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Showrunner notes, manual JSON edit & reflow — on completed LLM stages */}
-                    {["writers", "director", "producer", "mixer"].includes(s.key) &&
-                      s.status === "done" &&
-                      !generating &&
-                      stageArtifacts[s.key] && (
-                        <StageEditPanel
-                          roleLabel={s.label}
-                          artifact={stageArtifacts[s.key]}
-                          validator={STAGE_VALIDATORS[s.key]}
-                          busy={generating}
-                          onRevise={(notes) => reviseAndReflow(s.key, notes)}
-                          onReflow={() => reflowFrom(s.key)}
-                          onCommit={(parsed) => commitManualEdit(s.key, parsed)}
-                        />
-                      )}
-                  </div>
-                ))}
-              </div>
-            </div>
-              </TabsContent>
-
-              {/* ------------------------------ SCRIPT ----------------------------- */}
-              <TabsContent value="script">
-                <ScriptView script={mixed || manifest || directed || script} />
-              </TabsContent>
-
-              {/* ----------------------------- PLAYBACK ---------------------------- */}
-              <TabsContent value="playback">
-                {episode ? (
-                  <EpisodeView
-                    episode={episode}
-                    onSave={saveEpisodeToLibrary}
-                    saveNote={libStatus}
-                    onRetrySkipped={() => {
-                      setEpView("writing");
-                      runPipeline("foley");
-                    }}
-                  />
-                ) : (
+          {/* ----------------------- EPISODES · EMPTY STATE --------------------- */}
+          {section === "episodes" && !activeEpisodeId && (
+            <>
+              <div className="shrink-0 h-[72px]" />
+              <div className="flex-1 min-h-0 overflow-y-auto">
+                <ScrollPane>
                   <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                    Nothing in the can yet.{" "}
-                    <button onClick={() => setEpView("writing")} className="text-amber-700 underline">
-                      Head to the Writing Room
-                    </button>{" "}
-                    and generate one.
-                  </div>
-                )}
-              </TabsContent>
-
-              {/* ----------------------------- MIX ROOM ----------------------------- */}
-              <TabsContent value="mix">
-                {episode?.assets ? (
-                  <MixRoom
-                    episode={episode}
-                    mixEdits={mixEdits}
-                    setMixEdits={setMixEdits}
-                    onRerender={() => rerenderMix()}
-                    remixing={remixing}
-                    dirty={mixDirty}
-                    onSpecialist={runMixSpecialist}
-                    specBusy={specBusy}
-                    specNote={specNote}
-                  />
-                ) : (
-                  <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                    The mix room opens once an episode's audio stems are in hand —{" "}
-                    <button onClick={() => setEpView("writing")} className="text-amber-700 underline">
-                      generate an episode
-                    </button>{" "}
-                    or load one from the{" "}
-                    <button onClick={() => setSection("library")} className="text-amber-700 underline">
-                      library
+                    {episodes.length === 0 ? "No episodes yet." : "Select an episode from the list,"}{" "}
+                    <button onClick={createEpisode} className="text-amber-700 underline">
+                      {episodes.length === 0 ? "create your first one" : "or create a new one"}
                     </button>
                     .
                   </div>
-                )}
-              </TabsContent>
-            </Tabs>
+                </ScrollPane>
+              </div>
+            </>
           )}
 
-          {/* ------------------------------ LIBRARY ------------------------------ */}
-          {section === "library" && (
-            <ScrollPane>
-            {(() => {
-              const rec = library.find((r) => r.id === libSel) || null;
-              return (
-                <div>
-                  <SectionTitle kicker="The vault" title={rec ? rec.title : "Library"} />
-                  {libStatus && <div className="text-sm text-stone-500 mb-4">{libStatus}</div>}
-                  {!rec ? (
-                    <div className="rounded-xl border border-dashed border-stone-300 bg-white p-16 text-center text-stone-400">
-                      {library.length === 0 ? (
-                        <>
-                          Nothing in the vault. Save an episode from playback, or import a{" "}
-                          <span className="font-mono text-xs">.studio.json</span> file.
-                        </>
-                      ) : (
-                        "Select an episode from the list on the left."
-                      )}
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-stone-200 bg-white p-6 shadow-sm">
-                      <div className="text-sm text-stone-500 italic mb-2">{rec.logline}</div>
-                      <div className="text-xs text-stone-400 mb-5">
-                        saved {new Date(rec.savedAt).toLocaleString()} · {fmtTime(rec.duration || 0)} ·{" "}
-                        {rec.sizeMB ?? "?"} MB stems
+          {/* --------------------------- EPISODES · OPEN ------------------------ */}
+          {section === "episodes" && activeEpisodeId && (
+            <>
+              {/* Reserve the tab-bar band so the document sits at the same offset
+                  as every other section, even though this view has no tabs. */}
+              <div className="shrink-0 h-[72px]" />
+              <div className="flex-1 min-h-0 overflow-y-auto">
+              <EpisodeWorkspace
+                key={activeEpisodeId}
+                workspace={workspace}
+                setWorkspace={setWorkspace}
+                world={world}
+                cast={cast}
+                locations={locations}
+                apiKey={settings.anthropicKey}
+                audio={wsAudio}
+                episode={episode}
+                gen={wsGen}
+                error={wsError}
+                onGenerateAudio={openWorkspaceGate}
+                onOpenMix={() => setMixOpen(true)}
+                onSave={saveActiveEpisode}
+                onArchive={(archive) => setEpisodeArchived(activeEpisodeId, archive)}
+                archived={!!episodes.find((e) => e.id === activeEpisodeId)?.archived}
+                libStatus={libStatus}
+              />
+              </div>
+
+              {/* Mix Room — full-screen soundstage overlay over the document */}
+              {mixOpen && episode?.assets && (
+                <MixRoom
+                  episode={episode}
+                  mixEdits={mixEdits}
+                  setMixEdits={setMixEdits}
+                  onRerender={() => rerenderMix()}
+                  remixing={remixing}
+                  dirty={mixDirty}
+                  onSpecialist={runMixSpecialist}
+                  specBusy={specBusy}
+                  specNote={specNote}
+                  onClose={() => setMixOpen(false)}
+                />
+              )}
+
+              {/* Cost-confirm gate before any ElevenLabs spend */}
+              {wsGate && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 p-4" onClick={() => setWsGate(null)}>
+                  <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+                    <div className="font-serif text-2xl text-stone-900">Generate episode audio</div>
+                    <p className="mt-2 text-sm leading-relaxed text-stone-600">
+                      <span className="font-semibold">{wsGate.newChars.toLocaleString()} new</span> dialogue characters
+                      {wsGate.newChars < wsGate.chars
+                        ? ` (${(wsGate.chars - wsGate.newChars).toLocaleString()} reused from earlier takes, not re-billed)`
+                        : ""}{" "}
+                      will be sent to ElevenLabs, plus {wsGate.sfxCount} sound effect{wsGate.sfxCount === 1 ? "" : "s"}
+                      {wsGate.ambBeds ? ` and ${wsGate.ambBeds} ambience bed${wsGate.ambBeds === 1 ? "" : "s"}` : ""}.
+                      {wsGate.stageBeds ? ` ${wsGate.stageBeds} scene${wsGate.stageBeds === 1 ? "" : "s"} use a location soundstage — baked locally, free.` : ""}
+                    </p>
+                    {!settings.elKey.trim() ? (
+                      <div className="mt-4 text-sm text-red-700">
+                        No ElevenLabs API key — add one in{" "}
+                        <button onClick={() => { setWsGate(null); setSection("settings"); }} className="font-medium underline">
+                          Settings
+                        </button>{" "}
+                        to continue.
                       </div>
-                      <div className="flex gap-3">
+                    ) : (
+                      <div className="mt-5 flex gap-3">
                         <button
-                          onClick={() => loadEpisodeRecord(rec.id)}
-                          className="px-4 py-2 rounded-lg bg-amber-700 text-amber-50 text-sm font-semibold hover:bg-amber-800 transition-colors"
+                          onClick={() => runWorkspaceAudio(wsGate.manifest, wsGate.lineRefs)}
+                          className="rounded-lg bg-amber-700 px-5 py-2 text-sm font-semibold text-amber-50 transition-colors hover:bg-amber-800"
                         >
-                          ▶ Load
+                          Roll tape — generate audio
                         </button>
                         <button
-                          onClick={() => exportEpisodeFile(rec.id)}
-                          className="px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-600 hover:border-amber-600 hover:text-amber-700 transition-colors"
+                          onClick={() => setWsGate(null)}
+                          className="rounded-lg border border-stone-300 px-5 py-2 text-sm text-stone-600 transition-colors hover:border-stone-400"
                         >
-                          ↓ Export
-                        </button>
-                        <button
-                          onClick={() => {
-                            deleteEpisodeRecord(rec.id);
-                            setLibSel(null);
-                          }}
-                          className="px-3 py-2 rounded-lg border border-stone-300 text-xs font-semibold text-stone-400 hover:border-red-400 hover:text-red-600 transition-colors"
-                        >
-                          ✕ Delete
+                          Cancel
                         </button>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
-              );
-            })()}
-            </ScrollPane>
+              )}
+            </>
           )}
 
           {/* ----------------------------- SETTINGS ----------------------------- */}

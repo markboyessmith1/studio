@@ -114,6 +114,7 @@ export async function loadStudioState() {
     world: base.world || null,
     settings: base.settings || null,
     seed: base.seed ?? "",
+    workspace: base.workspace || null,
     cast: (charsRes.data || []).map(rowToCharacter),
     locations: (locsRes.data || []).map(rowToLocation),
     history: (histRes.data || []).map((r) => ({ title: r.title, summary: r.summary })),
@@ -146,6 +147,7 @@ export async function saveStudioState(state) {
   await Promise.all([
     supabase.from("studio_state").upsert({
       id: 1,
+      // workspace is no longer a singleton — each episode is its own record.
       data: { world: state.world, settings: state.settings, seed: state.seed },
       updated_at: new Date().toISOString(),
     }).then(({ error }) => { if (error) throw new Error(error.message); }),
@@ -172,7 +174,9 @@ export async function dbEpisodePut(rec) {
     .from(BUCKET)
     .upload(`${rec.id}.json`, blob, { upsert: true, contentType: "application/json" });
   if (upErr) throw new Error(upErr.message);
-  const { error } = await supabase.from("episodes").upsert({
+  // `archived` is optional: if the column hasn't been added to the episodes table,
+  // retry the upsert without it (the flag still rides along in the bucket JSON).
+  const baseRow = {
     id: rec.id,
     title: rec.title,
     logline: rec.logline,
@@ -180,7 +184,11 @@ export async function dbEpisodePut(rec) {
     duration: rec.duration,
     size_mb: rec.sizeMB,
     updated_at: new Date().toISOString(),
-  });
+  };
+  let { error } = await supabase.from("episodes").upsert({ ...baseRow, archived: !!rec.archived });
+  if (error && /archived/i.test(error.message || "")) {
+    ({ error } = await supabase.from("episodes").upsert(baseRow));
+  }
   if (error) throw new Error(error.message);
 }
 
@@ -202,10 +210,17 @@ export async function dbEpisodeDelete(id) {
 }
 
 export async function dbEpisodeAll() {
-  const { data, error } = await supabase
+  // Try selecting `archived`; if the column doesn't exist yet, fall back without it.
+  let { data, error } = await supabase
     .from("episodes")
-    .select("id, title, logline, saved_at, duration, size_mb")
+    .select("id, title, logline, saved_at, duration, size_mb, archived")
     .order("saved_at", { ascending: false });
+  if (error && /archived/i.test(error.message || "")) {
+    ({ data, error } = await supabase
+      .from("episodes")
+      .select("id, title, logline, saved_at, duration, size_mb")
+      .order("saved_at", { ascending: false }));
+  }
   if (error) throw new Error(error.message);
   return (data || []).map((r) => ({
     id: r.id,
@@ -214,6 +229,7 @@ export async function dbEpisodeAll() {
     savedAt: r.saved_at,
     duration: r.duration,
     sizeMB: r.size_mb,
+    archived: !!r.archived,
   }));
 }
 
