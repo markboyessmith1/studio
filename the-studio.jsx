@@ -19,6 +19,7 @@ import {
   dbPortraitDelete,
   signOut,
 } from "./src/supabase.js";
+import { usePodcasts, PodcastSwitcher } from "./src/PodcastsContext.jsx";
 import WorldContextEditor from "./src/WorldContextEditor.jsx";
 
 /* ============================================================================
@@ -379,6 +380,12 @@ function validatePortraitPrompt(j) {
 
 const EL_BASE = "https://api.elevenlabs.io/v1";
 
+// One blank line separates merged same-speaker paragraphs in stored text; at TTS
+// time it becomes an ElevenLabs pause so the single clip breathes between beats.
+const PARA_PAUSE = '<break time="0.4s" />';
+
+// Returns the audio bytes plus ElevenLabs' request-id header — the id lets later
+// generations stitch onto this one via previous_request_ids / next_request_ids.
 async function elBytes(url, apiKey, body) {
   const res = await fetch(url, {
     method: "POST",
@@ -389,21 +396,53 @@ async function elBytes(url, apiKey, body) {
     const detail = await res.text().catch(() => "");
     throw new Error(`ElevenLabs ${res.status}: ${detail.slice(0, 200)}`);
   }
-  return await res.arrayBuffer();
+  return { bytes: await res.arrayBuffer(), requestId: res.headers.get("request-id") || "" };
 }
 
-const ttsBytes = (key, voiceId, text, voiceSettings, modelId) =>
-  elBytes(`${EL_BASE}/text-to-speech/${voiceId}`, key, {
-    text,
+// Plain spoken text for previous_text / next_text conditioning: no markup, no
+// pause tags, single-spaced.
+const ttsContext = (text) =>
+  (text || "").replace(/<break[^>]*>/gi, " ").replace(/\s+/g, " ").trim();
+
+// previous_text / next_text and request-id stitching are model-dependent.
+// `eleven_v3` rejects them with "unsupported_model"; the multilingual, turbo
+// and flash families accept them. Default unknown ids to NOT supported so a
+// new/experimental model never gets bad requests by accident.
+const modelSupportsContinuity = (modelId) => {
+  const m = (modelId || "").toLowerCase();
+  if (!m) return false;
+  if (m.includes("v3")) return false;
+  return m.includes("multilingual_v2") || m.includes("turbo") || m.includes("flash");
+};
+
+// Returns { bytes, requestId }. opts carries cross-clip continuity:
+//   previousText / nextText        — the surrounding lines' spoken text
+//   previousRequestIds / nextRequestIds — ids of already-generated neighbours
+const ttsBytes = (key, voiceId, text, voiceSettings, modelId, opts = {}) => {
+  const continuity = modelSupportsContinuity(modelId);
+  const prevIds = continuity ? (opts.previousRequestIds || []).filter(Boolean).slice(-3) : [];
+  const nextIds = continuity ? (opts.nextRequestIds || []).filter(Boolean).slice(0, 3) : [];
+  const prevText = continuity ? ttsContext(opts.previousText) : "";
+  const nextText = continuity ? ttsContext(opts.nextText) : "";
+  return elBytes(`${EL_BASE}/text-to-speech/${voiceId}`, key, {
+    // Paragraph breaks (merged same-speaker beats) become an ElevenLabs pause.
+    text: (text || "").replace(/\n{2,}/g, ` ${PARA_PAUSE} `).replace(/\s*\n\s*/g, " ").trim(),
     model_id: modelId,
     voice_settings: voiceSettings,
+    ...(prevText ? { previous_text: prevText } : {}),
+    ...(nextText ? { next_text: nextText } : {}),
+    ...(prevIds.length ? { previous_request_ids: prevIds } : {}),
+    ...(nextIds.length ? { next_request_ids: nextIds } : {}),
   });
+};
 
-const soundBytes = (key, prompt, durationSeconds) =>
-  elBytes(`${EL_BASE}/sound-generation`, key, {
-    text: prompt,
-    duration_seconds: Math.min(22, Math.max(0.5, durationSeconds)),
-  });
+const soundBytes = async (key, prompt, durationSeconds) =>
+  (
+    await elBytes(`${EL_BASE}/sound-generation`, key, {
+      text: prompt,
+      duration_seconds: Math.min(22, Math.max(0.5, durationSeconds)),
+    })
+  ).bytes;
 
 async function fetchVoices(key) {
   const res = await fetch(`${EL_BASE}/voices`, { headers: { "xi-api-key": key } });
@@ -436,13 +475,25 @@ async function imageBytes(apiKey, prompt) {
   return b64ToBytes(b64);
 }
 
+// Exponential backoff: 4 attempts at ~0.6s / 1.5s / 3.5s. A 4xx that isn't 429
+// is deterministic (bad request, missing voice, etc.) so we fail fast on those
+// to avoid wasting time and bills on requests the server already rejected.
 async function withRetry(fn) {
-  try {
-    return await fn();
-  } catch (e) {
-    await new Promise((r) => setTimeout(r, 1200));
-    return await fn();
+  const delays = [600, 1500, 3500];
+  let lastErr;
+  for (let i = 0; i <= delays.length; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      const m = /ElevenLabs (\d{3})/.exec(e?.message || "");
+      const status = m ? Number(m[1]) : 0;
+      if (status >= 400 && status < 500 && status !== 429) throw e;
+      if (i === delays.length) throw e;
+      await new Promise((r) => setTimeout(r, delays[i] + Math.random() * 200));
+    }
   }
+  throw lastErr;
 }
 
 async function runPool(tasks, limit) {
@@ -476,7 +527,10 @@ function buildTimeline(manifest, assets, edits) {
   // clip without re-flowing the lines after it.
   const applyOv = (p, key) => {
     p.key = key;
-    p.pan = 0;
+    // Auto-layout pan (e.g. per-speaker stereo placement) is the default; a Mix
+    // Room override replaces it only when it explicitly sets a pan value.
+    const autoPan = clampNum(p.pan || 0, -1, 1);
+    p.pan = autoPan;
     p.eq = null;
     const cat = catOf(key);
     if (cat) p.volume *= clampNum(levels[cat] ?? 1, 0, 2); // category sub-mix
@@ -485,7 +539,7 @@ function buildTimeline(manifest, assets, edits) {
     p.start = Math.max(0, p.start + (o.dt || 0));
     const dist = Math.min(1, Math.max(0, o.dist || 0));
     p.volume = o.muted ? 0 : p.volume * (o.gain ?? 1) * (1 - 0.6 * dist);
-    p.pan = Math.min(1, Math.max(-1, o.pan || 0));
+    p.pan = o.pan != null ? Math.min(1, Math.max(-1, o.pan)) : autoPan;
     p.muted = !!o.muted;
     p.eq = eqIsFlat(o.eq) ? null : o.eq;
     return p;
@@ -530,6 +584,20 @@ function buildTimeline(manifest, assets, edits) {
 
     sceneMarkers.push({ start: sceneStart, location: scene.location, index: si, id: scene.id });
 
+    // Per-speaker stereo placement: spread the scene's distinct speakers across
+    // the field (kept modest so voices stay intelligible) so alternating or
+    // overlapping characters are easy to tell apart. Mix Room pan overrides win.
+    const speakers = [];
+    for (const ln of scene.lines || []) {
+      const c = (ln.character || "").trim();
+      if (c && !speakers.includes(c)) speakers.push(c);
+    }
+    const PAN_SPREAD = 0.45;
+    const speakerPan = {};
+    speakers.forEach((c, i) => {
+      speakerPan[c] = speakers.length < 2 ? 0 : -PAN_SPREAD + (2 * PAN_SPREAD * i) / (speakers.length - 1);
+    });
+
     const sfxAt = (type, lineIdx) =>
       (scene.sfx || [])
         .map((s, i) => ({ s, i }))
@@ -551,7 +619,7 @@ function buildTimeline(manifest, assets, edits) {
         // Voice leveler normalizes every line toward a common loudness before
         // the category level and any per-clip gain are applied.
         const baseVol = levelerOn ? levelerGain(dbuf) : 1;
-        pl = applyOv({ buffer: dbuf, start, volume: baseVol, sceneIndex: si }, `dlg-${si}-${li}`);
+        pl = applyOv({ buffer: dbuf, start, volume: baseVol, sceneIndex: si, pan: speakerPan[(line.character || "").trim()] ?? 0 }, `dlg-${si}-${li}`);
         placements.dialogue.push(pl);
         if (beds && !pl.muted) duckWindows.push([pl.start, pl.start + dbuf.duration]);
       }
@@ -900,47 +968,24 @@ const idbDelete = (id) => idbTx("readwrite", (s) => s.delete(id));
 const idbGet = (id) => idbTx("readonly", (s) => s.get(id));
 const idbAll = () => idbTx("readonly", (s) => s.getAll());
 
-// Hosted mode (Supabase configured) stores episodes remotely so the whole
-// team shares one library; otherwise the original local IndexedDB is used.
-const storePut = (rec) => (remoteEnabled ? dbEpisodePut(rec) : idbPut(rec));
-const storeGet = (id) => (remoteEnabled ? dbEpisodeGet(id) : idbGet(id));
-const storeDelete = (id) => (remoteEnabled ? dbEpisodeDelete(id) : idbDelete(id));
-const storeAll = () => (remoteEnabled ? dbEpisodeAll() : idbAll());
-
-// Studio state (world / cast / locations / seed / settings / history) follows
-// the same split: shared Supabase row when hosted, local IndexedDB otherwise.
+// Local IndexedDB primitives — used as the offline fallback when no
+// Supabase is configured. The hosted/local split lives in the component-level
+// wrappers (defined inside TheStudio) which close over the active podcast.
 const idbStateGet = () => idbTx("readonly", (s) => s.get(1), DB_STATE_STORE).then((r) => r?.data || null);
 const idbStatePut = (data) => idbTx("readwrite", (s) => s.put({ id: 1, data }), DB_STATE_STORE);
-const stateLoad = () => (remoteEnabled ? loadStudioState() : idbStateGet());
-const stateSave = (data) => (remoteEnabled ? saveStudioState(data) : idbStatePut(data));
 
-// Location soundstage audio banks: bytes only (the config rides in studio
-// state). One record per location, same hosted/local split as episodes.
 const idbStagePut = (locationId, rec) => idbTx("readwrite", (s) => s.put({ id: locationId, assetBytes: rec.assetBytes || {} }), DB_STAGE_STORE);
 const idbStageGet = (locationId) => idbTx("readonly", (s) => s.get(locationId), DB_STAGE_STORE).then((r) => r || null);
 const idbStageDelete = (locationId) => idbTx("readwrite", (s) => s.delete(locationId), DB_STAGE_STORE);
-const stageAudioPut = (locationId, rec) => (remoteEnabled ? dbSoundstagePut(locationId, rec) : idbStagePut(locationId, rec));
-const stageAudioGet = (locationId) => (remoteEnabled ? dbSoundstageGet(locationId) : idbStageGet(locationId));
-const stageAudioDelete = (locationId) => (remoteEnabled ? dbSoundstageDelete(locationId) : idbStageDelete(locationId)).catch(() => {});
 
-// Cast portraits: PNG bytes only (the prompt rides in studio state). Keyed by
-// the character's stable portraitKey, same hosted/local split as soundstages.
 const idbPortraitPut = (key, bytes) => idbTx("readwrite", (s) => s.put({ id: key, bytes }), DB_PORTRAIT_STORE);
 const idbPortraitGet = (key) => idbTx("readonly", (s) => s.get(key), DB_PORTRAIT_STORE).then((r) => r?.bytes || null);
 const idbPortraitDelete = (key) => idbTx("readwrite", (s) => s.delete(key), DB_PORTRAIT_STORE);
-const portraitPut = (key, bytes) => (remoteEnabled ? dbPortraitPut(key, bytes) : idbPortraitPut(key, bytes));
-const portraitGet = (key) => (remoteEnabled ? dbPortraitGet(key) : idbPortraitGet(key));
-const portraitDelete = (key) => (remoteEnabled ? dbPortraitDelete(key) : idbPortraitDelete(key)).catch(() => {});
 
-// Audio clip library: content-addressed MP3 store shared across all users.
 const idbAudioClipPut = (id, bytes) =>
   idbTx("readwrite", (s) => s.put({ id, bytes }), DB_AUDIO_CLIP_STORE);
 const idbAudioClipGet = (id) =>
   idbTx("readonly", (s) => s.get(id), DB_AUDIO_CLIP_STORE).then((r) => r?.bytes || null);
-const audioClipStore = (id, bytes, meta) =>
-  remoteEnabled ? dbAudioClipPut(id, bytes, meta) : idbAudioClipPut(id, bytes);
-const audioClipLoad = (id) =>
-  remoteEnabled ? dbAudioClipGet(id) : idbAudioClipGet(id);
 
 function bytesToB64(buf) {
   const u8 = new Uint8Array(buf);
@@ -975,7 +1020,13 @@ function hashKey(obj) {
 function dialogueSig(cast, line, model) {
   const ch = resolveCharacter(cast, line.character);
   const vs = { ...(ch?.settings || {}), ...(line.voice_settings || {}) };
-  return hashKey({ k: "dlg", voice: ch?.voiceId || "?", model, text: line.text, vs });
+  // previous_text / next_text change the rendered audio, so they belong in the
+  // cache key — but only when present, so context-free lines keep their old sig.
+  // Request-ids are non-deterministic and deliberately excluded.
+  const key = { k: "dlg", voice: ch?.voiceId || "?", model, text: line.text, vs };
+  if (line.previous_text) key.prev = line.previous_text;
+  if (line.next_text) key.next = line.next_text;
+  return hashKey(key);
 }
 
 const soundSig = (prompt, duration) => hashKey({ k: "snd", prompt, duration });
@@ -1158,7 +1209,35 @@ async function bakeSoundstageLoop(doc, resolveBuffer) {
   }
   if (!placed) return null;
   await resonanceReady(scene);
-  return await ctx.startRendering();
+  const rendered = await ctx.startRendering();
+  // Resonance's ambisonic decode (early reflections + low late-tail gain) leaves the
+  // bake far quieter than its source sounds, so soundstage ambience used to arrive
+  // almost inaudible on the episode timeline and had to be cranked in the Mix Room.
+  // Peak-normalize the loop to a consistent, audible level before it leaves the stage.
+  return normalizePeak(rendered, 0.9, 12);
+}
+
+// Scale a rendered buffer (in place) so its loudest sample hits targetPeak, capped at
+// maxGain so a near-silent loop isn't blown up. Uniform gain keeps the stage's
+// internal balance intact.
+function normalizePeak(buffer, targetPeak = 0.9, maxGain = 12) {
+  if (!buffer) return buffer;
+  let peak = 0;
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < d.length; i++) {
+      const a = Math.abs(d[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  if (peak <= 0) return buffer;
+  const gain = Math.min(maxGain, targetPeak / peak);
+  if (gain <= 1.01) return buffer;
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < d.length; i++) d[i] *= gain;
+  }
+  return buffer;
 }
 
 // Live audition engine — a plain closure so dragging dots repositions sources
@@ -1623,7 +1702,7 @@ function ScriptView({ script }) {
                     <span className="text-xs font-bold uppercase tracking-wide text-stone-500 w-20 shrink-0">
                       {ln.character}
                     </span>
-                    <span className="flex-1 text-sm leading-relaxed text-stone-700">{renderTaggedText(ln.text)}</span>
+                    <span className="flex-1 text-sm leading-relaxed text-stone-700 whitespace-pre-line">{renderTaggedText(ln.text)}</span>
                   </div>
                   {(ln.delivery_note || ln.direction) && (
                     <div className="text-xs italic text-amber-800 ml-20 mt-0.5">✎ {ln.delivery_note || ln.direction}</div>
@@ -1671,7 +1750,7 @@ function Transcript({ episode, seekRef, time }) {
                 <span className="text-xs font-bold uppercase tracking-wide text-stone-500 w-20 shrink-0">
                   {lt.character}
                 </span>
-                <span className={"text-sm leading-relaxed " + (isActive ? "text-stone-900" : "text-stone-700")}>
+                <span className={"text-sm leading-relaxed whitespace-pre-line " + (isActive ? "text-stone-900" : "text-stone-700")}>
                   {renderTaggedText(lt.text)}
                   {lt.missing && <span className="text-amber-700 text-xs ml-2">(audio skipped)</span>}
                 </span>
@@ -3794,13 +3873,16 @@ const WS_BLOCK_STYLES = {
   location: { title: "Location", glyph: "⌂", bg: "bg-amber-50", label: "text-amber-600", body: "text-amber-900", ph: "placeholder:text-amber-500/60" },
 };
 
+// Default per-scene dialogue target (~2 min at conversational pace); editable per scene.
+const SCENE_TARGET_DEFAULT = 300;
+
 function newWorkspaceBlock(type, extra = {}) {
   const base = { id: wsUid(), type };
   switch (type) {
     case "location":
       return { ...base, locationId: "", mood: "", notes: "", ...extra };
     case "scene":
-      return { ...base, name: "", location: "", intent: "", children: [], ...extra };
+      return { ...base, name: "", location: "", intent: "", targetWords: SCENE_TARGET_DEFAULT, children: [], ...extra };
     case "script":
       return { ...base, lines: [{ id: wsUid(), character: "", delivery: "", text: "" }], ...extra };
     case "sound":
@@ -3895,7 +3977,8 @@ function serializeWorkspace(ws, locations = []) {
     if (b.type === "scene") {
       lines.push(`## SCENE: ${b.name || "(untitled scene)"}`);
       if (b.location) lines.push(`Location: ${b.location}`);
-      if (b.intent) lines.push(b.intent);
+      if (b.intent) lines.push(`Scene intent: ${b.intent}`);
+      if (b.targetWords) lines.push(`Target length: about ${b.targetWords} words of dialogue.`);
       lines.push("");
       for (const child of b.children || []) serializeBlockLines(child, lines, locations);
     } else {
@@ -3936,17 +4019,22 @@ You receive the show context and the current episode document. Write the next sc
     { "character": "Character Name", "delivery": "brief performance note", "text": "spoken words only" }
   ]
 }
-Rules: 6–14 lines. "character" must be a name from the provided characters when possible. "text" is ONLY spoken words — no stage directions. Keep "delivery" terse (e.g. "quietly", "barely holding it together"). Honor each character's established voice, the synopsis, and any director/producer notes in the document.`;
+Rules: Ground the scene in the episode SYNOPSIS and where the story currently stands in the document — the new scene must advance that through-line. Size the spoken dialogue to the requested target length (use the line count to hit it; default to 6–14 lines when no target is given). "character" must be a name from the provided characters when possible. "text" is ONLY spoken words — no stage directions. Keep "delivery" terse (e.g. "quietly", "barely holding it together"). Honor each character's established voice and any director/producer notes in the document.`;
 
 const WS_DIALOGUE_SYSTEM = `You are a collaborating screenwriter inside a single episode document for a serialized fictional audio drama. The writer owns the document. You CONTINUE the most recent scene with more dialogue — never rewrite existing lines.
 
 You receive the show context and the current document. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
 { "lines": [ { "character": "Character Name", "delivery": "brief note", "text": "spoken words only" } ] }
-Rules: 4–10 lines that flow naturally from the last lines in the document. "text" is ONLY spoken words. Honor established character voices and any notes in the document.`;
+Rules: Continue so the new lines flow naturally from the last lines in the document. Ground the dialogue in BOTH the current scene's intent/description AND the episode SYNOPSIS. Respect the scene's target length — add roughly the number of words requested below and then stop; do not overshoot the scene's target. "text" is ONLY spoken words. Honor established character voices and any notes in the document.`;
 
-const WS_SOUND_SYSTEM = `You are the Sound Designer of a fictional audio drama, collaborating inside an episode document. You receive the show context and the document. Propose the ambient and foley palette for the current setting. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
-{ "items": [ "distant jazz trio", "glasses clinking", "low crowd murmur" ] }
-Rules: 3–7 concrete sound items — continuous ambiences and discrete foley events drawn from the locations and action in the document. Each item is a short phrase, no sentences.`;
+const WS_SOUND_SYSTEM = `You are the Sound Designer of a fictional audio drama, collaborating inside an episode document. You receive the show context and the episode's dialogue as a NUMBERED list of script lines. Weave the sound design directly INTO the script by attaching concrete foley and ambient effects to specific lines as inline "(...)" cues. Respond with STRICT JSON ONLY — no markdown fences, no preamble:
+{ "effects": [ { "line": 3, "position": "start", "sound": "door creaks open" }, { "line": 7, "position": "end", "sound": "distant thunder" } ] }
+Rules:
+- 3–8 effects total, placed on the lines where the action naturally calls for them.
+- "line" is the number of a script line from the NUMBERED SCRIPT LINES below. "position" is "start" or "end" — where in that line the cue sits.
+- "sound" is a short, concrete sound phrase: no full sentences, no dialogue, no character names.
+- Inline "(...)" cues are NEVER spoken — they are stripped out before voice synthesis — so describe the SOUND itself, never words for a character to say.
+- Never change the spoken words of any line; you only add sound cues.`;
 
 const WS_IMPORT_SYSTEM = `You are a script editor for a fictional audio drama. You are given RAW TEXT — a prose story, a rough script, an outline, a transcript, anything — and you structure it into a producible episode document. You do NOT invent a new story: preserve the source's content, dialogue and meaning; only segment, assign and lightly format it.
 
@@ -4048,8 +4136,39 @@ function workspaceToScript(ws, cast, locations) {
 // stripped from the spoken text and turned into an SFX that plays in parallel
 // with the line (under_line), not in series.
 const INLINE_SFX_RE = /\(([^)]+)\)/g;
+// stripCue keeps merged paragraph breaks as plain "\n\n" (so the transcript reads
+// cleanly); ttsBytes turns each into a PARA_PAUSE so the single clip breathes.
 const stripCue = (text) =>
-  (text || "").replace(/\[[^\]]+\]/g, "").replace(INLINE_SFX_RE, "").replace(/\s+/g, " ").trim();
+  (text || "")
+    .replace(/\[[^\]]+\]/g, "")
+    .replace(INLINE_SFX_RE, "")
+    .split(/\n{2,}/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n\n");
+// A neighbour line's clean spoken text, for previous_text / next_text conditioning.
+const lineContext = (line) => (line ? stripCue(line.text).replace(/\s+/g, " ").trim() : "");
+// ElevenLabs caps a single text-to-speech request at 5,000 characters, so a merged
+// line must stay under it.
+const MAX_LINE_CHARS = 5000;
+// Combine consecutive lines whose (non-empty) character matches the previous line.
+// Each original line's text becomes its own paragraph; the first line's id wins.
+// A merge is skipped (the speaker continues on a fresh line) when it would exceed
+// the per-line character cap.
+function mergeConsecutiveSpeakers(lines) {
+  const out = [];
+  for (const ln of lines || []) {
+    const prev = out[out.length - 1];
+    const ch = (ln.character || "").trim();
+    const combined = prev ? `${(prev.text || "").trim()}\n\n${(ln.text || "").trim()}`.trim() : "";
+    if (prev && ch && (prev.character || "").trim() === ch && combined.length <= MAX_LINE_CHARS) {
+      prev.text = combined;
+    } else {
+      out.push({ ...ln });
+    }
+  }
+  return out;
+}
 const cueOf = (text, fallback) => {
   const m = (text || "").match(/\[([^\]]+)\]/g);
   return (m ? m.map((s) => s.slice(1, -1)).join("; ") : "") || (fallback || "");
@@ -4172,12 +4291,14 @@ function manifestToWorkspaceBlocks(manifest) {
       children.push({
         id: wsUid(),
         type: "script",
-        lines: sc.lines.map((l) => ({
-          id: wsUid(),
-          character: l.character || "",
-          delivery: "",
-          text: l.direction ? `[${l.direction}] ${l.text}` : l.text || "",
-        })),
+        lines: mergeConsecutiveSpeakers(
+          sc.lines.map((l) => ({
+            id: wsUid(),
+            character: l.character || "",
+            delivery: "",
+            text: l.direction ? `[${l.direction}] ${l.text}` : l.text || "",
+          }))
+        ),
       });
     if (sc.sfx?.length)
       children.push({ id: wsUid(), type: "sound", text: sc.sfx.map((s) => s.prompt).join("\n") });
@@ -5237,6 +5358,23 @@ function SceneContainer({ scene, index, cast, locations, onChange, onDelete, onM
         <div className="pt-1">
           <WSText value={scene.name} onChange={(v) => onChange({ ...scene, name: v })} placeholder="Scene title…" className="font-serif text-2xl text-stone-900" />
           <WSText value={scene.intent} onChange={(v) => onChange({ ...scene, intent: v })} placeholder="What happens here" className="mt-1 text-sm text-stone-500" />
+          <div className="mt-1 flex items-center gap-2 text-xs text-stone-400">
+            <label htmlFor={`scene-target-${scene.id}`}>Target length</label>
+            <input
+              id={`scene-target-${scene.id}`}
+              type="number"
+              min={40}
+              max={2000}
+              step={20}
+              value={scene.targetWords ?? SCENE_TARGET_DEFAULT}
+              onChange={(e) => {
+                const n = parseInt(e.target.value, 10);
+                onChange({ ...scene, targetWords: Number.isFinite(n) ? Math.max(40, Math.min(2000, n)) : SCENE_TARGET_DEFAULT });
+              }}
+              className="w-16 rounded-md border border-stone-200 bg-white px-1.5 py-0.5 text-right text-xs text-stone-700 focus:border-stone-400 focus:outline-none"
+            />
+            <span>words of dialogue (~{((scene.targetWords ?? SCENE_TARGET_DEFAULT) / 150).toFixed(1)} min)</span>
+          </div>
 
           <div className="mt-3 space-y-1">
             {(scene.children || []).map((c) => (
@@ -5306,7 +5444,7 @@ function WSActionsMenu({ busy, onAction, archived }) {
           <div className="px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">Generate</div>
           <Item k="scene" label="Generate Scene" glyph="❖" />
           <Item k="dialogue" label="Generate Dialogue" glyph="❝" />
-          <Item k="sound" label="Generate Sound Design" glyph="♪" />
+          <Item k="sound" label="Place Sound Effects" glyph="♪" />
           <div className="mt-1 border-t border-stone-100 px-3 pb-1 pt-2 text-[11px] font-semibold uppercase tracking-widest text-stone-400">Reviews</div>
           <Item k="review:writer" label="AI Writer Review" glyph="✍" />
           <Item k="review:director" label="Director Review" glyph="✎" />
@@ -5409,27 +5547,47 @@ function EpisodeWorkspace({ workspace, setWorkspace, world, cast, locations, api
         return { id: wsUid(), character: l.character || "", delivery: "", text: d ? `[${d}] ${t}` : t };
       };
       if (key === "scene") {
-        // A whole new scene with its dialogue as a script child.
+        // A whole new scene with its dialogue as a script child. The model
+        // grounds the scene in the episode SYNOPSIS (provided in `user`) and
+        // sizes the dialogue to the requested target.
+        const target = SCENE_TARGET_DEFAULT;
         const out = await callClaudeJSON({
           system: WS_SCENE_SYSTEM,
-          user,
+          user: `${user}\n\n=== NEW SCENE TARGET ===\nTarget dialogue length for this new scene: about ${target} words. Use the episode synopsis to decide what should happen.`,
           validate: (j) => (Array.isArray(j?.lines) && j.lines.length ? null : "missing lines"),
           apiKey,
         });
         addScene({
           name: out.scene || "New Scene",
           location: out.location || "",
+          targetWords: target,
           generated: true,
-          children: [newWorkspaceBlock("script", { generated: true, lines: out.lines.map(aiLine) })],
+          children: [newWorkspaceBlock("script", { generated: true, lines: mergeConsecutiveSpeakers(out.lines.map(aiLine)) })],
         });
       } else if (key === "dialogue") {
+        // Continuing the last scene: respect its target. Count words already
+        // spoken in that scene and ask only for the remainder.
+        const scenes = ws.blocks.filter((b) => b.type === "scene");
+        const lastScene = scenes[scenes.length - 1] || null;
+        const target = lastScene?.targetWords || SCENE_TARGET_DEFAULT;
+        const wordCount = (s) => (s || "").trim().split(/\s+/).filter(Boolean).length;
+        const sceneScripts = (lastScene?.children || []).filter((c) => c.type === "script");
+        const usedWords = sceneScripts.reduce(
+          (n, c) => n + (c.lines || []).reduce((m, ln) => m + wordCount(stripCue(ln.text)), 0),
+          0
+        );
+        const remaining = Math.max(0, target - usedWords);
+        if (remaining < 20) {
+          setErr(`This scene is already at its ${target}-word target (used ${usedWords}). Raise the target or generate a new scene.`);
+          return;
+        }
         const out = await callClaudeJSON({
           system: WS_DIALOGUE_SYSTEM,
-          user,
+          user: `${user}\n\n=== CONTINUATION BUDGET ===\nThe current scene's target length is ${target} words; about ${usedWords} have been spoken so far. Add roughly ${remaining} more words of dialogue, then stop.`,
           validate: (j) => (Array.isArray(j?.lines) && j.lines.length ? null : "missing lines"),
           apiKey,
         });
-        const newLines = out.lines.map(aiLine);
+        const newLines = mergeConsecutiveSpeakers(out.lines.map(aiLine));
         // Append onto the last script child of the last scene, else add one.
         setBlocks((bs) => {
           const scenes = bs.filter((b) => b.type === "scene");
@@ -5444,18 +5602,64 @@ function EpisodeWorkspace({ workspace, setWorkspace, world, cast, locations, api
               return { ...b, children: [...children, newWorkspaceBlock("script", { generated: true, lines: newLines })] };
             return {
               ...b,
-              children: children.map((c, i) => (i === lastScriptIdx ? { ...c, lines: [...c.lines, ...newLines] } : c)),
+              // Re-merge at the seam so a continued speaker fuses onto the last line.
+              children: children.map((c, i) => (i === lastScriptIdx ? { ...c, lines: mergeConsecutiveSpeakers([...c.lines, ...newLines]) } : c)),
             };
           });
         });
       } else if (key === "sound") {
-        const out = await callClaudeJSON({
-          system: WS_SOUND_SYSTEM,
-          user,
-          validate: (j) => (Array.isArray(j?.items) && j.items.length ? null : "missing items"),
-          apiKey,
-        });
-        addChildToLastScene(newWorkspaceBlock("sound", { generated: true, text: out.items.join("\n") }));
+        // Enumerate every script line in document order so the model can target
+        // them by number, then weave its effects back in as inline "(...)" cues —
+        // which stripCue/inlineSfxTags already exclude from voice synthesis.
+        const refs = [];
+        const numbered = [];
+        for (const b of ws.blocks) {
+          const kids = b.type === "scene" ? b.children || [] : [b];
+          for (const c of kids) {
+            if (c.type !== "script") continue;
+            for (const ln of c.lines || []) {
+              if (!ln.character && !ln.text) continue;
+              refs.push({ blockId: c.id, lineId: ln.id });
+              numbered.push(`${refs.length}. ${(ln.character || "—").toUpperCase()}: ${ln.text || ""}`);
+            }
+          }
+        }
+        if (!refs.length) {
+          setErr("Add some script lines first — sound effects are placed inline within the dialogue.");
+        } else {
+          const out = await callClaudeJSON({
+            system: WS_SOUND_SYSTEM,
+            user: `${user}\n\n=== NUMBERED SCRIPT LINES ===\n${numbered.join("\n")}`,
+            validate: (j) => (Array.isArray(j?.effects) && j.effects.length ? null : "missing effects"),
+            apiKey,
+          });
+          // Collect cues per target line, keyed by block + line id.
+          const edits = new Map();
+          for (const e of out.effects || []) {
+            const r = refs[Number(e.line) - 1];
+            const sound = (e.sound || "").replace(/[()]/g, "").trim();
+            if (!r || !sound) continue;
+            const k = `${r.blockId}::${r.lineId}`;
+            const ed = edits.get(k) || { starts: [], ends: [] };
+            (e.position === "start" ? ed.starts : ed.ends).push(sound);
+            edits.set(k, ed);
+          }
+          if (!edits.size) {
+            setErr("The sound designer didn't return any placeable effects — try again.");
+          } else {
+            const withSfx = (text, ed) => {
+              let t = (text || "").trim();
+              for (const s of ed.starts) if (!t.includes(`(${s})`)) t = `(${s}) ${t}`.trim();
+              for (const s of ed.ends) if (!t.includes(`(${s})`)) t = `${t} (${s})`.trim();
+              return t;
+            };
+            const patchScript = (c) =>
+              c.type === "script"
+                ? { ...c, lines: (c.lines || []).map((ln) => { const ed = edits.get(`${c.id}::${ln.id}`); return ed ? { ...ln, text: withSfx(ln.text, ed) } : ln; }) }
+                : c;
+            setBlocks((bs) => bs.map((b) => (b.type === "scene" ? { ...b, children: (b.children || []).map(patchScript) } : patchScript(b))));
+          }
+        }
       } else if (key.startsWith("review:")) {
         const role = key.split(":")[1];
         const out = await callClaudeJSON({
@@ -5646,6 +5850,40 @@ function EpisodeWorkspace({ workspace, setWorkspace, world, cast, locations, api
 }
 
 export default function TheStudio() {
+  // Active podcast (show). Each podcast owns its own world / cast / locations /
+  // episodes / history / audio library. The provider above sets the key on
+  // this component so all per-podcast state resets cleanly on switch — these
+  // wrappers therefore close over a stable `podcast` value for the whole
+  // lifetime of the component.
+  const { active: podcast } = usePodcasts();
+
+  const stateLoad = () => (remoteEnabled ? loadStudioState(podcast) : idbStateGet());
+  const stateSave = (data) => (remoteEnabled ? saveStudioState(podcast, data) : idbStatePut(data));
+
+  const storePut = (rec) => (remoteEnabled ? dbEpisodePut(podcast, rec) : idbPut(rec));
+  const storeGet = (id) => (remoteEnabled ? dbEpisodeGet(podcast, id) : idbGet(id));
+  const storeDelete = (id) => (remoteEnabled ? dbEpisodeDelete(podcast, id) : idbDelete(id));
+  const storeAll = () => (remoteEnabled ? dbEpisodeAll(podcast) : idbAll());
+
+  const stageAudioPut = (locationId, rec) =>
+    remoteEnabled ? dbSoundstagePut(podcast, locationId, rec) : idbStagePut(locationId, rec);
+  const stageAudioGet = (locationId) =>
+    remoteEnabled ? dbSoundstageGet(podcast, locationId) : idbStageGet(locationId);
+  const stageAudioDelete = (locationId) =>
+    (remoteEnabled ? dbSoundstageDelete(podcast, locationId) : idbStageDelete(locationId)).catch(() => {});
+
+  const portraitPut = (key, bytes) =>
+    remoteEnabled ? dbPortraitPut(podcast, key, bytes) : idbPortraitPut(key, bytes);
+  const portraitGet = (key) =>
+    remoteEnabled ? dbPortraitGet(podcast, key) : idbPortraitGet(key);
+  const portraitDelete = (key) =>
+    (remoteEnabled ? dbPortraitDelete(podcast, key) : idbPortraitDelete(key)).catch(() => {});
+
+  const audioClipStore = (id, bytes, meta) =>
+    remoteEnabled ? dbAudioClipPut(podcast, id, bytes, meta) : idbAudioClipPut(id, bytes);
+  const audioClipLoad = (id) =>
+    remoteEnabled ? dbAudioClipGet(podcast, id) : idbAudioClipGet(id);
+
   // Navigation: primary section → (for collections) selected item → tab view.
   // Initialized from the URL on first render; synced back to URL via useEffect below.
   const navigate = useNavigate();
@@ -5946,7 +6184,11 @@ export default function TheStudio() {
     const cache = assetCacheRef.current;
     if (cache.has(spec.sig)) return cache.get(spec.sig).buffer;
     if (!decodeCtxRef.current) decodeCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    // Request-id of an already-generated neighbour (if any), so this clip stitches
+    // onto it. Available when re-generating between existing clips; best-effort mid-render.
+    const ridOf = (s) => (s && cache.get(s)?.requestId) || null;
     let bytes = await audioClipLoad(spec.sig).catch(() => null);
+    let requestId = "";
     if (!bytes) {
       const key = settings.elKey.trim();
       bytes = await withRetry(async () => {
@@ -5954,13 +6196,20 @@ export default function TheStudio() {
           const ch = resolveCharacter(cast, spec.line.character);
           if (!ch || !ch.voiceId) throw new Error(`No voice mapped for "${spec.line.character}"`);
           const vs = { ...ch.settings, ...(spec.line.voice_settings || {}) };
-          return await ttsBytes(key, ch.voiceId, spec.line.text, vs, settings.elModel);
+          const r = await ttsBytes(key, ch.voiceId, spec.line.text, vs, settings.elModel, {
+            previousText: spec.line.previous_text,
+            nextText: spec.line.next_text,
+            previousRequestIds: ridOf(spec.prevSig) ? [ridOf(spec.prevSig)] : [],
+            nextRequestIds: ridOf(spec.nextSig) ? [ridOf(spec.nextSig)] : [],
+          });
+          requestId = r.requestId;
+          return r.bytes;
         }
         return await soundBytes(key, spec.prompt, spec.duration ?? 3);
       });
       const meta =
         spec.kind === "dialogue"
-          ? { type: "tts", text: spec.line.text, voiceId: resolveCharacter(cast, spec.line.character)?.voiceId, model: settings.elModel }
+          ? { type: "tts", text: spec.line.text, voiceId: resolveCharacter(cast, spec.line.character)?.voiceId, model: settings.elModel, requestId }
           : { type: "sfx", prompt: spec.prompt, durationSeconds: spec.duration ?? 3 };
       // Persist the clip to the shared content-addressed store BEFORE returning so
       // the episode can rehydrate it on reload. Surface failures rather than
@@ -5972,7 +6221,7 @@ export default function TheStudio() {
       }
     }
     const buffer = await decodeCtxRef.current.decodeAudioData(bytes.slice(0));
-    cache.set(spec.sig, { bytes, buffer });
+    cache.set(spec.sig, { bytes, buffer, requestId });
     generatedSigsRef.current.add(spec.sig); // remembered on the episode record for rehydration
     return buffer;
   }
@@ -6026,8 +6275,27 @@ export default function TheStudio() {
       (sc.sfx || []).forEach((s, i) =>
         plan.push({ kind: "sfx", sceneIndex: si, sfxIndex: i, sig: soundSig(s.prompt, s.duration_s ?? 3), prompt: s.prompt, duration: s.duration_s ?? 3, label: s.prompt })
       );
-      (sc.lines || []).forEach((ln, li) =>
-        plan.push({ kind: "dialogue", sceneIndex: si, lineIndex: li, sig: dialogueSig(cast, ln, settings.elModel), line: ln, label: ln.character })
+      // Enrich each line with its neighbours' spoken text (previous_text / next_text)
+      // so separately-generated clips keep prosody continuity; carry neighbour sigs
+      // so request-id stitching can resolve them at generation time.
+      const lines = sc.lines || [];
+      const continuity = modelSupportsContinuity(settings.elModel);
+      const enriched = lines.map((ln, li) => ({
+        ...ln,
+        previous_text: continuity ? lineContext(lines[li - 1]) : "",
+        next_text: continuity ? lineContext(lines[li + 1]) : "",
+      }));
+      const sigs = enriched.map((l) => dialogueSig(cast, l, settings.elModel));
+      // ElevenLabs only accepts previous_request_ids / next_request_ids from the
+      // SAME voice — passing a different speaker's id deterministically 400s. Only
+      // carry a neighbour sig when that neighbour shares this line's character.
+      const sameChar = (a, b) => a && b && (a.character || "").trim() === (b.character || "").trim();
+      enriched.forEach((line, li) =>
+        plan.push({
+          kind: "dialogue", sceneIndex: si, lineIndex: li, sig: sigs[li], line, label: line.character,
+          prevSig: continuity && li > 0 && sameChar(lines[li - 1], line) ? sigs[li - 1] : null,
+          nextSig: continuity && li < enriched.length - 1 && sameChar(lines[li + 1], line) ? sigs[li + 1] : null,
+        })
       );
     });
     return plan;
@@ -6174,7 +6442,8 @@ export default function TheStudio() {
         const buffer = p.kind === "ambience" && p.stage ? await ensureStageLoop(p) : await ensureClip(p);
         placeAsset(assets, p, buffer);
       } catch (e) {
-        skipped.push(p.kind === "dialogue" ? `${p.line.character}: "${(p.line.text || "").slice(0, 24)}…"` : p.prompt || `ambience scene ${p.sceneIndex + 1}`);
+        const label = p.kind === "dialogue" ? `${p.line.character}: "${(p.line.text || "").slice(0, 24)}…"` : p.prompt || `ambience scene ${p.sceneIndex + 1}`;
+        skipped.push(`${label} — ${(e?.message || "unknown").slice(0, 120)}`);
       }
       done++;
       setWsGen({ busy: true, done, total: plan.length, note: "Generating audio…" });
@@ -6410,8 +6679,27 @@ export default function TheStudio() {
       (sc.sfx || []).forEach((s, i) =>
         plan.push({ kind: "sfx", key: `sfx-${si}-${i}`, sceneIndex: si, sfxIndex: i, label: `SFX · ${(s.prompt || "").slice(0, 38)}`, prompt: s.prompt, duration: s.duration_s ?? 2 })
       );
-      (sc.lines || []).forEach((ln, li) =>
-        plan.push({ kind: "dialogue", key: `dlg-${si}-${li}`, sceneIndex: si, lineIndex: li, label: `${ln.character} · "${(ln.text || "").slice(0, 30)}…"`, line: ln })
+      // Neighbour spoken text (previous_text / next_text) + neighbour sigs for
+      // request-id stitching — keeps separately-generated clips continuous.
+      // Some models (e.g. eleven_v3) reject these fields, so gate on model
+      // support and only stitch within a single voice.
+      const lines = sc.lines || [];
+      const continuity = modelSupportsContinuity(settings.elModel);
+      const enriched = lines.map((ln, li) => ({
+        ...ln,
+        previous_text: continuity ? lineContext(lines[li - 1]) : "",
+        next_text: continuity ? lineContext(lines[li + 1]) : "",
+      }));
+      const sigs = enriched.map((l) => dialogueSig(cast, l, settings.elModel));
+      const sameChar = (a, b) => a && b && (a.character || "").trim() === (b.character || "").trim();
+      enriched.forEach((line, li) =>
+        plan.push({
+          kind: "dialogue", key: `dlg-${si}-${li}`, sceneIndex: si, lineIndex: li,
+          label: `${line.character} · "${(line.text || "").slice(0, 30)}…"`, line,
+          sig: sigs[li],
+          prevSig: continuity && li > 0 && sameChar(lines[li - 1], line) ? sigs[li - 1] : null,
+          nextSig: continuity && li < enriched.length - 1 && sameChar(lines[li + 1], line) ? sigs[li + 1] : null,
+        })
       );
     });
     if (mf.outro_sting?.prompt)
@@ -6465,36 +6753,45 @@ export default function TheStudio() {
           place(p, rendered);
           setAsset(p.key, "done");
         } catch (e) {
-          skipped.push(p.label);
+          skipped.push(`${p.label} — ${(e?.message || "unknown").slice(0, 120)}`);
           setAsset(p.key, "failed");
         }
       } else {
         setAsset(p.key, "working");
         try {
           let bytes = await audioClipLoad(p.sig);
+          let requestId = "";
           if (!bytes) {
+            const ridOf = (s) => (s && cache.get(s)?.requestId) || null;
             bytes = await withRetry(async () => {
               if (p.kind === "dialogue") {
                 const ch = resolveCharacter(cast, p.line.character);
                 if (!ch || !ch.voiceId) throw new Error(`no voice mapped for "${p.line.character}"`);
                 const vs = { ...ch.settings, ...(p.line.voice_settings || {}) };
-                return await ttsBytes(key, ch.voiceId, p.line.text, vs, settings.elModel);
+                const r = await ttsBytes(key, ch.voiceId, p.line.text, vs, settings.elModel, {
+                  previousText: p.line.previous_text,
+                  nextText: p.line.next_text,
+                  previousRequestIds: ridOf(p.prevSig) ? [ridOf(p.prevSig)] : [],
+                  nextRequestIds: ridOf(p.nextSig) ? [ridOf(p.nextSig)] : [],
+                });
+                requestId = r.requestId;
+                return r.bytes;
               }
               return await soundBytes(key, p.prompt, p.duration);
             });
             const meta = p.kind === "dialogue"
-              ? { type: "tts", text: p.line.text, voiceId: resolveCharacter(cast, p.line.character)?.voiceId, model: settings.elModel }
+              ? { type: "tts", text: p.line.text, voiceId: resolveCharacter(cast, p.line.character)?.voiceId, model: settings.elModel, requestId }
               : { type: "sfx", prompt: p.prompt, durationSeconds: p.duration };
             audioClipStore(p.sig, bytes, meta).catch(() => {});
           }
           // decodeAudioData detaches its input — decode a copy, keep the raw
           // bytes for the episode library.
           const buffer = await decodeCtx.decodeAudioData(bytes.slice(0));
-          cache.set(p.sig, { bytes, buffer });
+          cache.set(p.sig, { bytes, buffer, requestId });
           place(p, buffer);
           setAsset(p.key, "done");
         } catch (e) {
-          skipped.push(p.label);
+          skipped.push(`${p.label} — ${(e?.message || "unknown").slice(0, 120)}`);
           setAsset(p.key, "failed");
         }
       }
@@ -7191,12 +7488,14 @@ export default function TheStudio() {
           children.push(
             newWorkspaceBlock("script", {
               generated: true,
-              lines: lines.map((l) => ({
-                id: wsUid(),
-                character: l.character || "",
-                delivery: "",
-                text: (l.delivery || "").trim() ? `[${l.delivery.trim()}] ${l.text.trim()}` : (l.text || "").trim(),
-              })),
+              lines: mergeConsecutiveSpeakers(
+                lines.map((l) => ({
+                  id: wsUid(),
+                  character: l.character || "",
+                  delivery: "",
+                  text: (l.delivery || "").trim() ? `[${l.delivery.trim()}] ${l.text.trim()}` : (l.text || "").trim(),
+                }))
+              ),
             })
           );
         const sounds = (sc.sounds || []).map((s) => (s || "").trim()).filter(Boolean);
@@ -7431,7 +7730,7 @@ export default function TheStudio() {
       let url = auditionCacheRef.current.get(sig);
       if (!url) {
         setAuditionWorking(voiceId);
-        const bytes = await withRetry(() => ttsBytes(key, voiceId, text, c.settings, settings.elModel));
+        const { bytes } = await withRetry(() => ttsBytes(key, voiceId, text, c.settings, settings.elModel));
         url = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
         auditionCacheRef.current.set(sig, url);
       }
@@ -7594,8 +7893,9 @@ export default function TheStudio() {
       {/* Primary navigation */}
       <aside className="w-60 shrink-0 border-r border-stone-200 bg-white flex flex-col min-h-0">
         <div className="px-6 pt-4 pb-4 border-b border-stone-100">
-          <div className="font-serif text-lg text-stone-900 leading-tight">{world.showTitle || "Untitled Show"}</div>
-          <div className="text-xs text-stone-400 ">
+          <PodcastSwitcher />
+          <div className="text-xs text-stone-400 mt-1">
+            {world.showTitle ? `${world.showTitle} · ` : ""}
             {history.length} episode{history.length === 1 ? "" : "s"}
           </div>
         </div>
